@@ -2,6 +2,17 @@
 
 Release notes for the Helper Tools add-on, newest first. Each release bumps both pack manifests so Minecraft recognises the update.
 
+## Version 1.6.1: bug fixes
+
+- 🚀 Teleports to coordinates, biomes, spawn and waypoints no longer drop you into a cave when the surface is covered in grass, flowers, snow or carpet. Escape to Surface and the lava rescue had the same problem.
+- 🏘️ **Modern Village apartments:** the second flight of stairs blocked the top of the first, so the upper floors could not be reached. The flights now switch back.
+- 🏙️ **City hall:** the top of the staircase had a one-block hole down to the ground floor.
+- 📐 A blueprint whose saved structure had gone missing could never be deleted and kept counting towards the limit of 12.
+- 🛡️ "Restrict edits to operators" now also covers effects, the Elytra kit, XP, gear and trim kits, enchanting, pets, teleports to players, coordinates and biomes, copying and saving blueprints. Visitors can no longer use them either.
+- ⛏️ Vein Miner drops follow Silk Touch and Fortune on the pickaxe.
+- 💡 Light Up no longer perches torches on grass or snow layers, where they popped off.
+- Builds and trips recover a ticking area left behind by a script reload, and undoing a doorbell forgets it.
+
 ## Version 1.6.0
 
 - Move and turn previews, place seven individual furniture blocks and save up to 12 blueprints per player per world.
