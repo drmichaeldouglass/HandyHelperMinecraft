@@ -1804,7 +1804,7 @@ test('draining stops on real failures, reports them, and preserves undo', async 
     const { ctx, player, dimension, tick } = harness();
     const commands = [];
     dimension.getBlock = () => {
-      if (unavailable) throw new Error('chunk unloaded');
+      if (unavailable && commands.at(-1)?.startsWith('fill')) throw new Error('chunk unloaded');
       return { typeId: 'minecraft:water', isAir: false };
     };
     dimension.runCommand = command => {
@@ -2666,4 +2666,128 @@ test('fruit farm prompt points to the end where its chest really is', () => {
   assert.ok(chest.x1 > (plan.bounds.x1 + plan.bounds.x2) / 2, 'chest is at the +x (left-hand) end');
   const contraption = evaluate('CONTRAPTIONS').find(c => c.key === 'fruit_farm');
   assert.match(contraption.prompt(plan), /left-hand end/);
+});
+
+test('changing dimensions while a build loads cancels it and releases the original area', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const commands = [];
+  let loaded = false;
+  dimension.getBlock = () => loaded ? {} : undefined;
+  dimension.runCommand = c => commands.push(c);
+  const build = ctx.executeBuildPlan(player, ctx.createBaseTemplatePlan(player, 'simple_house'), 'house', 'done');
+  await new Promise(resolve => setImmediate(resolve));
+  player.dimension = { id: 'minecraft:nether', runCommand: dimension.runCommand };
+  loaded = true;
+  await tick();
+  assert.equal(await build, false);
+  assert.deepEqual(commands.map(c => c.split(' ').slice(0,2).join(' ')), ['tickingarea add', 'tickingarea remove']);
+});
+
+test('unloaded chunks stop construction before overwriting an undo snapshot', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const commands = [];
+  dimension.getBlock = () => undefined;
+  dimension.runCommand = c => commands.push(c);
+  const build = ctx.executeBuildPlan(player, ctx.createBaseTemplatePlan(player, 'simple_house'), 'house', 'done');
+  for (let i = 0; i < 7; i++) await tick();
+  assert.equal(await build, false);
+  assert.equal(commands.length, 2);
+  assert.match(commands[1], /^tickingarea remove/);
+});
+
+test('zero structure saves block edits and zero loads keep undo available for retry', async () => {
+  const { ctx, player, dimension } = harness();
+  const commands = [];
+  let successCount = 0;
+  dimension.runCommand = c => { commands.push(c); return { successCount }; };
+  await ctx.executePlatform(player, previewBounds, 3, 'minecraft:stone');
+  assert.equal(commands.length, 1);
+  successCount = 1;
+  await ctx.executePlatform(player, previewBounds, 3, 'minecraft:stone');
+  successCount = 0;
+  await ctx.executeUndo(player);
+  assert.match(commands.at(-1), /^structure load/);
+  successCount = 1;
+  await ctx.executeUndo(player);
+  assert.match(commands.at(-1), /^structure delete/);
+  assert.equal(commands.filter(c => c.startsWith('structure load')).length, 2);
+});
+
+test('cleanup only removes previewed entities still in range and identifiable', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const forms = previewForms(ctx);
+  const removed = [];
+  const drop = id => ({ id, typeId: 'minecraft:item', remove: () => removed.push(id),
+    getComponent: () => ({ itemStack: { typeId: 'minecraft:stone' } }) });
+  const unreadable = { ...drop('unknown'), getComponent: () => undefined };
+  dimension.getEntities = () => [drop('old'), drop('gone'), unreadable];
+  ctx.confirmAreaCleanup(player, 20, {items:true});
+  dimension.getEntities = () => [drop('old'), drop('new'), unreadable];
+  forms[0].resolve({ selection:0 });
+  await tick();
+  assert.deepEqual(removed, ['old']);
+  ctx.confirmAreaCleanup(player, 20, {items:true});
+  player.dimension = { ...dimension, id:'minecraft:nether' };
+  forms[1].resolve({ selection:0 });
+  await tick();
+  assert.deepEqual(removed, ['old']);
+});
+
+test('spawn travel prefers the saved floor over a roof and avoids a blocked return point', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  const world = sparseWorld(dimension);
+  for (const [k,v] of Object.entries({x:0,y:64,z:0,dim:dimension.id})) player.setDynamicProperty('saved_spawn_'+k,v);
+  world.set(0,63,0,'minecraft:stone');
+  world.set(0,67,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[0].loc.y, 64);
+  world.set(0,64,0,'minecraft:stone');
+  world.set(0,65,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[1].loc.y, 68);
+});
+
+test('world spawn sentinel searches the surface and skips hazardous footing', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  player.getSpawnPoint = () => undefined;
+  ctx.world.getDefaultSpawnLocation = () => ({x:0,y:32767,z:0});
+  dimension.getTopmostBlock = () => ({location:{y:63}});
+  const world = sparseWorld(dimension);
+  world.set(0,63,0,'minecraft:magma');
+  world.set(3,63,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[0].loc.x, 3.5);
+  assert.equal(player.teleports[0].loc.y, 64);
+});
+
+test('failed replant commands preserve the last seed and refused mining costs no durability', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  powersPlayer(ctx, player, undefined, { power_auto_replant:true });
+  const world = sparseWorld(dimension);
+  world.set(0,63,0,'minecraft:farmland');
+  let seed = {typeId:'minecraft:wheat_seeds', amount:1};
+  const container = {size:1, getItem:()=>seed, setItem:(i,item)=>{seed=item;}};
+  player.getComponent = name => name === 'inventory' ? {container} : undefined;
+  for (const refuse of [()=>({successCount:0}), ()=>{throw Error('refused');}]) {
+    dimension.runCommand = refuse;
+    ctx.handlePowerBlockBreak(breakEvent(player, dimension, {x:0,y:64,z:0}, 'minecraft:wheat', {growth:7}));
+    await tick();
+    assert.equal(seed.amount,1);
+    assert.equal(ctx.breakBlocksWithDrops(dimension,[{x:1,y:63,z:1}]),0);
+  }
+});
+
+test('copy height form cannot start a preview in another dimension', async () => {
+  const { ctx, player, tick, intervals } = harness();
+  withPlayerProperties(player);
+  modalForm(ctx, [], [5]);
+  ctx.markCopyCorner(player, 0);
+  ctx.markCopyCorner(player, 1);
+  ctx.openCopyForm(player);
+  player.dimension = { id:'minecraft:nether' };
+  await tick();
+  assert.equal(intervals.size, 0);
+  assert.match(player.messages.at(-1), /Return to the dimension/);
 });

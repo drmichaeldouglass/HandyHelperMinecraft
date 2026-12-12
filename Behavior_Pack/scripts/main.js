@@ -220,7 +220,12 @@ function isValidEntity(entity) {
  */
 function runCommand(source, command) {
   try {
-    return Promise.resolve(source.runCommand(command));
+    const result = source.runCommand(command);
+    // A structure operation has no verifiable block-level no-op fallback.
+    if (result?.successCount === 0 && /^structure (save|load) /.test(command)) {
+      throw new Error("Structure command did not succeed: " + command);
+    }
+    return Promise.resolve(result);
   } catch (err) {
     return Promise.reject(err);
   }
@@ -577,7 +582,7 @@ function escapeToSurface(player) {
         const block = dim.getBlock({ x: px, y: y, z: pz });
         // Water counts as a surface, so the rescue also works from the bottom of
         // an ocean, lake or flooded cave: the player comes up on top of the water.
-        if (block && !block.isAir && !LAVA_BLOCKS.has(block.typeId)) {
+        if (isLandingFloor(block)) {
           const above1 = dim.getBlock({ x: px, y: y + 1, z: pz });
           const above2 = dim.getBlock({ x: px, y: y + 2, z: pz });
           if (above1 && above1.isAir && above2 && above2.isAir) {
@@ -619,7 +624,7 @@ function findSafeSpotAbove(player, maxLift = 8) {
       const feet = dim.getBlock({ x: x, y: y, z: z });
       const head = dim.getBlock({ x: x, y: y + 1, z: z });
       const floor = dim.getBlock({ x: x, y: y - 1, z: z });
-      if (feet && feet.isAir && head && head.isAir && floor && !floor.isAir && !LIQUID_BLOCKS.has(floor.typeId)) {
+      if (feet && feet.isAir && head && head.isAir && isLandingFloor(floor, false)) {
         return { x: x + 0.5, y: y, z: z + 0.5 };
       }
     } catch (e) {
@@ -997,22 +1002,6 @@ function getDimensionBuildRange(player) {
 
 function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value));
-}
-
-/**
- * Returns a Y value the player can safely be placed at, or null if none was
- * found. World spawn reports Y as 32767 when the spawn height is "wherever the
- * ground happens to be", which is far outside the world and cannot be used.
- */
-function resolveStandableY(dimension, location) {
-  const range = getBuildRangeForDimension(dimension.id);
-  const y = Math.floor(Number(location.y));
-  if (Number.isFinite(y) && y >= range.min && y <= range.max) return y;
-  try {
-    const topBlock = dimension.getTopmostBlock({ x: Math.floor(location.x), z: Math.floor(location.z) });
-    if (topBlock) return Math.min(range.max - 1, topBlock.location.y + 1);
-  } catch (e) {}
-  return null;
 }
 
 function validateBuildBounds(player, bounds) {
@@ -1463,6 +1452,10 @@ function executeBuildPlanUnlocked(player, plan, actionType, successMessage, soun
   let areaAdded = false;
   return loadBuildArea(dimension, plan.bounds, areaName).then((added) => {
     areaAdded = added;
+    if (!isValidEntity(player) || player.dimension.id !== dimension.id) {
+      throw new Error("Player left the build dimension while the area loaded.");
+    }
+    if (!isAreaLoaded(dimension, plan.bounds)) throw new Error("Some build chunks are still unloaded.");
     return captureUndoSnapshot(player, plan.bounds, actionType);
   }).then(async (record) => {
     snapshotSaved = true;
@@ -1474,6 +1467,7 @@ function executeBuildPlanUnlocked(player, plan, actionType, successMessage, soun
     player.playSound(sound, { volume: 1.0, pitch: 1.1 });
     return true;
   }).catch((err) => {
+    if (!isValidEntity(player)) return false;
     if (!snapshotSaved) {
       // Nothing was changed, and Undo still holds the previous build, so do not suggest it.
       player.sendMessage(`§cCould not save an undo snapshot of this area, so nothing was built: ${err}§r`);
@@ -4953,8 +4947,8 @@ function findCleanupTargets(player, radius, options) {
     if (entity.typeId === "minecraft:item") {
       try {
         const item = entity.getComponent("item");
-        if (item && item.itemStack && item.itemStack.typeId === ITEM_ID) continue;
-      } catch (e) {}
+        if (!item?.itemStack || item.itemStack.typeId === ITEM_ID) continue;
+      } catch (e) { continue; }
     }
     targets.push(entity);
     counts.set(category, (counts.get(category) || 0) + 1);
@@ -4964,7 +4958,9 @@ function findCleanupTargets(player, radius, options) {
 
 function confirmAreaCleanup(player, radius, options) {
   try {
+    const dimensionId = player.dimension.id;
     const preview = findCleanupTargets(player, radius, options);
+    const approvedIds = new Set(preview.targets.map(entity => entity.id));
     const summary = preview.counts.size
       ? Array.from(preview.counts.entries()).map(([category, count]) => `• ${category}: ${count}`).join("\n")
       : "Nothing matching your choices was found.";
@@ -4977,18 +4973,24 @@ function confirmAreaCleanup(player, radius, options) {
       .button1("✅ Clean Up")
       .button2("❌ Cancel");
     form.show(player).then((response) => {
-      if (!response.canceled && response.selection === 0) executeAreaCleanup(player, radius, options);
+      if (response.canceled || response.selection !== 0 || !isValidEntity(player)) return;
+      if (player.dimension.id !== dimensionId) {
+        player.sendMessage("§eCleanup cancelled because you changed dimensions.§r");
+        return;
+      }
+      executeAreaCleanup(player, radius, options, approvedIds);
     }).catch((e) => console.error("Cleanup confirmation error: " + e));
   } catch (err) {
     player.sendMessage(`§cCould not scan this area: ${err}§r`);
   }
 }
 
-function executeAreaCleanup(player, radius, options) {
+function executeAreaCleanup(player, radius, options, approvedIds) {
   try {
     const cleanup = findCleanupTargets(player, radius, options);
     let removed = 0;
     for (const entity of cleanup.targets) {
+      if (!approvedIds.has(entity.id)) continue;
       try { entity.remove(); removed++; } catch (e) {}
     }
     player.sendMessage(`§a🧹 Area cleaned! Removed ${removed} selected objects within ${radius} blocks.§r`);
@@ -5044,6 +5046,7 @@ function executeUndoUnlocked(player) {
   let areaAdded = false;
   return loadBuildArea(undoDimension, lastAction.bounds, areaName).then((added) => {
     areaAdded = added;
+    if (!isAreaLoaded(undoDimension, lastAction.bounds)) throw new Error("Some undo chunks are still unloaded. Move closer and retry.");
     return runCommand(undoDimension, loadCmd);
   }).finally(() => {
     if (areaAdded) return removeTickingArea(undoDimension, areaName);
@@ -5143,34 +5146,14 @@ function teleportToSpawn(player) {
     const sDim = player.getDynamicProperty("saved_spawn_dim");
 
     if (sx !== undefined && sy !== undefined && sz !== undefined) {
-      const targetDim = sDim ? getDimensionById(sDim) : player.dimension;
-      player.teleport({ x: sx + 0.5, y: sy, z: sz + 0.5 }, { dimension: targetDim });
-      player.sendMessage(`§b🚀 Teleported to your saved travel point (${sx}, ${sy}, ${sz})!§r`);
-      player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
-      return;
+      return teleportToCoordinates(player, { x: sx, y: sy, z: sz }, sDim ? getDimensionById(sDim) : player.dimension);
     }
-
-    const spawnLoc = player.getSpawnPoint();
-    if (spawnLoc) {
-      const bedY = resolveStandableY(spawnLoc.dimension, spawnLoc);
-      if (bedY !== null) {
-        player.teleport({ x: Math.floor(spawnLoc.x) + 0.5, y: bedY, z: Math.floor(spawnLoc.z) + 0.5 }, { dimension: spawnLoc.dimension });
-        player.sendMessage(`§b🚀 Teleported to spawn point (${Math.floor(spawnLoc.x)}, ${bedY}, ${Math.floor(spawnLoc.z)})!§r`);
-        player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
-        return;
-      }
-    }
-
-    const defSpawn = world.getDefaultSpawnLocation();
-    const overworld = world.getDimension("overworld");
-    const spawnY = resolveStandableY(overworld, defSpawn);
-    if (spawnY === null) {
-      player.sendMessage("§eCould not work out a safe height for the world spawn. Use 📍 Set Spawn Point Here to save your own travel point.§r");
-      return;
-    }
-    player.teleport({ x: Math.floor(defSpawn.x) + 0.5, y: spawnY, z: Math.floor(defSpawn.z) + 0.5 }, { dimension: overworld });
-    player.sendMessage(`§b🚀 Teleported to world spawn (${Math.floor(defSpawn.x)}, ${spawnY}, ${Math.floor(defSpawn.z)})!§r`);
-    player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
+    const spawn = player.getSpawnPoint();
+    if (spawn) return teleportToCoordinates(player, spawn, spawn.dimension);
+    // World spawn may use 32767 as a sentinel for the surface.
+    const { x, y, z } = world.getDefaultSpawnLocation();
+    const range = getBuildRangeForDimension("overworld");
+    return teleportToCoordinates(player, { x, y: y >= range.min && y <= range.max ? y : undefined, z }, world.getDimension("overworld"));
   } catch (err) {
     player.sendMessage(`§cCould not teleport to spawn: ${err}§r`);
   }
@@ -5232,7 +5215,17 @@ const ARRIVAL_OFFSETS = [
   { x: 6, z: 6 }, { x: -6, z: 6 }, { x: 6, z: -6 }, { x: -6, z: -6 }
 ];
 
-const LAVA_BLOCKS = new Set(["minecraft:lava", "minecraft:flowing_lava"]);
+const UNSAFE_FLOORS = new Set([
+  "minecraft:lava", "minecraft:flowing_lava", "minecraft:fire", "minecraft:soul_fire",
+  "minecraft:magma", "minecraft:cactus", "minecraft:campfire", "minecraft:soul_campfire",
+  "minecraft:powder_snow", "minecraft:sweet_berry_bush", "minecraft:wither_rose"
+]);
+
+function isLandingFloor(block, allowWater = true) {
+  if (!block || block.isAir || UNSAFE_FLOORS.has(block.typeId)) return false;
+  if (LIQUID_BLOCKS.has(block.typeId)) return allowWater;
+  return block.isSolid !== false;
+}
 
 // Chunk radius of the temporary ticking area, and how long to let it load.
 const TRAVEL_AREA_RADIUS = 2;
@@ -5511,7 +5504,7 @@ async function teleportToCoordinates(player, coordinates, targetDimension) {
   const x = clampNumber(Math.floor(coordinates.x), -WORLD_EDGE, WORLD_EDGE);
   const z = clampNumber(Math.floor(coordinates.z), -WORLD_EDGE, WORLD_EDGE);
   const requestedY = Number.isFinite(coordinates.y)
-    ? clampNumber(Math.floor(coordinates.y), range.min + 1, range.max - 2) : null;
+    ? clampNumber(Math.floor(coordinates.y), range.min + 1, range.max - 1) : null;
   const areaName = getTravelAreaName(player);
   let areaCreated = false;
   try {
@@ -5556,6 +5549,14 @@ function findArrivalSpot(dimension, x, z, requestedY) {
   return null;
 }
 
+function* landingHeights(start, lowest, requested) {
+  // Prefer the requested storey even if the roof is also walkable.
+  if (requested !== null) yield requested;
+  for (let y = start; y >= lowest; y--) {
+    if (y !== requested) yield y;
+  }
+}
+
 /**
  * Scans a column downwards for solid, non-lava footing with two air blocks
  * above it. Returns null when the chunk is not loaded yet or the column has
@@ -5570,7 +5571,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
   if (requestedY !== null) {
     // Underground destination: search around the reported height so the player
     // lands inside the structure instead of on the surface far above it.
-    startY = Math.min(range.max - 2, requestedY + 4);
+    startY = Math.min(range.max - 1, requestedY + 4);
     lowestY = Math.max(range.min + 1, requestedY - 24);
   } else if (isNether) {
     startY = NETHER_CEILING_SCAN_Y;
@@ -5590,7 +5591,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
     lowestY = range.min + 1;
   }
 
-  for (let y = startY; y >= lowestY; y--) {
+  for (const y of landingHeights(startY, lowestY, requestedY)) {
     try {
       const floor = dimension.getBlock({ x: x, y: y - 1, z: z });
       const feet = dimension.getBlock({ x: x, y: y, z: z });
@@ -5598,7 +5599,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
       if (!floor || !feet || !head) return null;
       if (!feet.isAir || !head.isAir) continue;
       // Water is fine to land on - the player just swims. Lava is not.
-      if (floor.isAir || LAVA_BLOCKS.has(floor.typeId)) continue;
+      if (!isLandingFloor(floor)) continue;
       return { x: x, y: y, z: z };
     } catch (e) {
       return null;
@@ -6629,8 +6630,8 @@ function breakBlocksWithDrops(dimension, positions) {
   let broken = 0;
   for (const p of positions) {
     try {
-      dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air destroy`);
-      broken++;
+      const result = dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air destroy`);
+      if (result?.successCount !== 0) broken++;
     } catch (e) {}
   }
   return broken;
@@ -6658,23 +6659,23 @@ function mineVein(player, dimension, start, family) {
   return broken;
 }
 
-/** Takes one item of `typeId` from the player's inventory; false when they have none. */
-function takeOneItem(player, typeId) {
-  try {
-    const container = player.getComponent("inventory").container;
-    for (let i = 0; i < container.size; i++) {
-      const item = container.getItem(i);
-      if (!item || item.typeId !== typeId) continue;
-      if (item.amount > 1) {
-        item.amount -= 1;
-        container.setItem(i, item);
-      } else {
-        container.setItem(i);
-      }
-      return true;
+// Run the synchronous placement before charging the seed. A refused command
+// must leave the original stack (including its metadata) untouched.
+function plantWithSeed(player, typeId, plant) {
+  if (isCreative(player)) return plant();
+  const container = player.getComponent("inventory").container;
+  for (let i = 0; i < container.size; i++) {
+    const item = container.getItem(i);
+    if (!item || item.typeId !== typeId) continue;
+    if (plant()?.successCount === 0) return;
+    if (item.amount > 1) {
+      item.amount--;
+      container.setItem(i, item);
+    } else {
+      container.setItem(i);
     }
-  } catch (e) {}
-  return false;
+    return;
+  }
 }
 
 function replantCrop(player, dimension, location, cropId, crop) {
@@ -6685,8 +6686,9 @@ function replantCrop(player, dimension, location, cropId, crop) {
       const spot = dimension.getBlock(location);
       const soil = dimension.getBlock({ x: location.x, y: location.y - 1, z: location.z });
       if (!spot || !spot.isAir || !soil || soil.typeId !== crop.soil) return;
-      if (!isCreative(player) && !takeOneItem(player, crop.seed)) return;
-      dimension.runCommand(`setblock ${location.x} ${location.y} ${location.z} ${withBlockStates(cropId, { [crop.state]: 0 })}`);
+      if (player.dimension.id !== dimension.id) return;
+      const command = `setblock ${location.x} ${location.y} ${location.z} ${withBlockStates(cropId, { [crop.state]: 0 })}`;
+      plantWithSeed(player, crop.seed, () => dimension.runCommand(command));
     } catch (e) {}
   }, 10);
 }
@@ -6814,6 +6816,10 @@ function openCopyForm(player) {
     .slider("Height above the ground (blocks):", 1, 64, { valueStep: 1, defaultValue: 10 });
   form.show(player).then((response) => {
     if (response.canceled) return;
+    if (player.dimension.id !== c1.dimensionId) {
+      player.sendMessage("§eReturn to the dimension where you marked the corners.§r");
+      return;
+    }
     const bounds = copyBoundsFromCorners(c1, c2, Math.round(response.formValues[0]));
     const [sx, sy, sz] = boundsSize(bounds);
     if (sx > COPY_MAX_SIDE || sz > COPY_MAX_SIDE || sy > COPY_MAX_HEIGHT) {

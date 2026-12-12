@@ -2,6 +2,14 @@
 
 Release notes for the Helper Tools add-on, newest first. Each release bumps both pack manifests so Minecraft recognises the update.
 
+## Version 1.5.8
+
+- Building stops before saving over Undo if you leave the dimension or the build area fails to load. Copy also rechecks the dimension after you choose the height.
+- Failed structure saves and loads no longer count as successful. You can retry Undo if the area is unavailable or the load fails.
+- Area Cleanup only removes targets from the confirmation list that still match and remain in range. It skips unreadable drops and cancels if you change dimensions.
+- Returning to spawn checks for standing room. Travel prefers your saved floor over the roof, and travel and rescue avoid hazards such as magma, cactus and powder snow.
+- Auto-replant keeps your seeds when planting fails. Tree Feller and Vein Miner skip durability charges for refused block breaks.
+
 ## Version 1.5.7: review fixes
 
 A review of the whole add-on. The script was type-checked against the `@minecraft/server` 2.9.0 typings, every block, block state, item, entity, biome and enchantment name was checked against Mojang's `@minecraft/vanilla-data`, and every build was replayed in a simulated block world. These problems turned up:
