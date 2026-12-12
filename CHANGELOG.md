@@ -2,6 +2,13 @@
 
 Release notes for the Helper Tools add-on, newest first. Each release bumps both pack manifests so Minecraft recognises the update.
 
+## Version 1.6.0
+
+- Move and turn previews, place seven individual furniture blocks and save up to 12 blueprints per player per world.
+- Generate repeatable city layouts with a numeric seed. Towers vary in height, use and style, with a lit pedestrian street on the road grid.
+- Undo and redo up to five edits per session. Large builds display progress and can be stopped with the wand. Use Undo to restore blocks after stopping.
+- Operators can protect named plots and restrict editing and game controls. Players can customise their Favourites menu.
+
 ## Version 1.5.8
 
 - Building stops before saving over Undo if you leave the dimension or the build area fails to load. Copy also rechecks the dimension after you choose the height.

@@ -1,8 +1,8 @@
 # 🪄 Helper Tools: a Minecraft Bedrock Add-On
 
-**Current version: 1.5.8** · Requires Minecraft Bedrock **1.26.40 or newer** · No experiments needed
+**Current version: 1.6.0** · Requires Minecraft Bedrock **1.26.40 or newer** · No experiments needed
 
-Helper Tools gives every player a **Helper Device**, a glowing magic wand. Use it and a colourful menu opens with one-tap helpers: change the time or weather, heal up, escape from a cave, gain superpowers, summon tame pets, teleport to friends or biomes, and build anything from a simple hole to a whole furnished village, a glowing beacon, a sphere or a swimming pool. Builder tools show a glowing 3D preview in the world before anything changes, and the last build can be undone.
+Helper Tools gives every player a **Helper Device**, a glowing magic wand. Use it and a colourful menu opens with one-tap helpers: change the time or weather, heal up, escape from a cave, gain superpowers, summon tame pets, teleport to friends or biomes, and build anything from a simple hole to a whole furnished village, a glowing beacon, a sphere or a swimming pool. Builder tools show a glowing 3D preview in the world before anything changes, and you can undo and redo up to five builds.
 
 It was made with younger players in mind, so every option is a big labelled button and nothing needs typing in chat. It works just as well for grown-ups who want quick building and travel tools.
 
@@ -10,7 +10,7 @@ It was made with younger players in mind, so every option is a big labelled butt
 
 ## ✨ What the add-on does
 
-The Helper Device menu has eight sections.
+The Helper Device includes eight categories and a personal **⭐ Favourites** menu. Choose **Edit favourites** to pin tools for this world.
 
 | Section | What's inside |
 | --- | --- |
@@ -62,7 +62,10 @@ Builds are placed in front of you, in the direction you are facing.
 | 🧹 **Area Cleanup** | Removes dropped items, XP orbs, arrows, boats and minecarts or hostile mobs within 10 to 100 blocks. Players, pets, villagers and friendly mobs are protected. |
 | 📋 **Copy & Paste** | Mark two corners, copy everything between them (up to 64 × 128 × 64 blocks) and paste it in front of you, turned if you like. Undoable. |
 | 🗿 **Place a Statue** | Places a statue or pixel-art picture made from a 3D model or image with `tools/model_to_structure.py`. A rubber duck comes with the add-on. |
-| ↩️ **Undo Last Build/Hole** | Puts back what your last build replaced |
+| ↩️ **Undo Last Build/Hole** | Restore up to five recent builds or use **Redo** to reapply them |
+| 🪑 **Place Furniture** | Position a chair, sofa, lamp, table, TV, fridge or computer |
+| 📚 **Blueprint Library** | Save up to 12 named builds per player in this world, then place or delete them |
+| 🛡️ **World Protection** | Operators can restrict editing and protect up to 24 plots |
 
 ### 📍 Spawn & Teleport
 - 📍 **Set Spawn Point Here** and 🚀 **Teleport to Spawn Point**
@@ -160,13 +163,21 @@ Pick a section, then a tool. Every sub-menu has a **⬅️ Back** button.
 1. Stand where you want the build to start and face the direction you want it to go.
 2. Open **🏗️ Builder Tools**, choose a tool and set the sliders and options.
 3. Leave **✨ Show 3D Glowing Preview Guide First** turned on. A glowing outline of the build appears in the world.
-4. Walk around to check the size and position. A window asks you to choose **✅ Confirm & Execute** to build or **❌ Cancel** to try again.
-5. Made a mistake? Use **↩️ Undo Last Build/Hole**.
+4. Choose **Move or rotate** to shift the anchor by up to 32 blocks along each axis or turn the build in 90° steps. Turns are relative to the original direction. Check the new box and coordinates before choosing **Build here**. Copy selections stay anchored to their marked corners.
+5. Large builds show command progress above the hotbar. Use your wand again and select **Stop building** to stop at a batch boundary. Completed blocks remain until you use **Undo Last Build/Hole**.
 
-About undo:
-- It remembers **one** build per player: your most recent dig, fill, flatten, platform, base, house, village, shape, beacon, pool, drain, contraption, bridge, staircase, paste or statue. A new build replaces the saved one.
-- The undo is kept in memory, so it is lost when the world is closed.
-- Torches from **Light Up Area** and things removed by **Area Cleanup** can't be undone.
+### Undo and redo
+
+- Each player has five levels of block history until the world closes. A new edit clears Redo. Undo restores the whole box, including changes other players made there afterwards.
+- Spawned mobs, vehicles, inventory rewards, Light Up Area and Area Cleanup are outside block history.
+
+### Saving a blueprint
+
+Mark both ground corners with **Copy & Paste**, then choose **Blueprint Library → Save marked area**. Name it, select the height above the higher corner and confirm the selection. The same 64 × 128 × 64 limit applies as for copying. Blueprints survive world restarts and stay separate from your clipboard. Select a design to place a rotated copy or delete it.
+
+### Generating a city
+
+Choose **Build a Village or City → Random City**. Leave the seed blank or enter up to nine digits. The same seed recreates the lot arrangement, towers and pedestrian street. Use the same palette and furniture settings to reproduce the interiors. The 61 × 61 grid includes five towers, a park, a restaurant, a shopping mall and a city hall.
 
 For the **Modern Village** or **Modern City**, find a reasonably open area, leave **Flatten and prepare the ground first** on unless the land is already flat, and wait a few seconds while it builds in stages. In the city, every tower has a lift core behind the lobby: open a lift door, step in and the bubble column carries you up (left shaft) or down (right shaft); open the door on the storey you want and step out.
 
@@ -210,6 +221,10 @@ These work with Cheats on. They are handy if you lose your device or prefer typi
 You can also get a spare device from the main menu with **🎁 Get Extra Helper Device**.
 
 ### Multiplayer
+Operators can open **Builder Tools → World Protection** to restrict building, undo, cleanup, mining powers, game modes, coordinates, time and weather controls to operators. Members can use those tools by default. Visitors cannot edit with them.
+
+To protect a plot, mark two opposite corners with **Copy & Paste**, then select **World Protection → Protect marked plot**. The entire vertical column between those corners is protected in that dimension, even for operators. Select the plot to remove protection. These settings cover direct Helper Tools edits. Ordinary Minecraft actions, spreading fluids, explosions and other add-ons can still affect the plot.
+
 Every player gets their own Helper Device and their own undo. **👥 Teleport to Another Player** lists everyone online. Time and weather changes affect everyone in the world; game mode changes only affect you.
 
 ---
@@ -221,7 +236,7 @@ Every player gets their own Helper Device and their own undo. **👥 Teleport to
 | The device didn't appear | Run `/scriptevent tools:device`, or rejoin the world. Check the behavior pack is active in the world settings. |
 | The device looks like a purple and black square | The resource pack isn't active. Activate **Helper Tools (Resource Pack)** under Resource Packs. |
 | Nothing happens when I use the device | Make sure your Minecraft is 1.26.40 or newer. Older versions can't run the add-on's scripts. |
-| "Nothing to undo!" | Undo only covers your most recent build, and only until the world is closed. |
+| "Nothing to undo!" | Each player has up to five edits in memory until the world closes. |
 | A biome isn't found | It may be further away than the search reaches (about 4,000 blocks in each direction), or not exist in that dimension. |
 | `/locate` says unknown command or no permission | Turn Cheats on and make sure you are an operator. |
 
