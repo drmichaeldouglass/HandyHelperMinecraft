@@ -1,9 +1,9 @@
-import { world, system, ItemStack, BiomeTypes, BlockVolume, BlockPermutation, EnchantmentTypes } from "@minecraft/server";
+import { world, system, PlayerPermissionLevel, ItemStack, BiomeTypes, BlockVolume, BlockPermutation, EnchantmentTypes } from "@minecraft/server";
 import { ActionFormData, ModalFormData, MessageFormData } from "@minecraft/server-ui";
 
 const ITEM_ID = "tools:helper_device";
 
-// Undo history storage: Map<playerId, UndoRecord>
+// Undo history storage: Map<playerId, { undo, redo }>
 const undoHistory = new Map();
 
 const activeBuilds = new Set();
@@ -40,8 +40,8 @@ function executePlatform(player, ...args) {
   return runExclusiveBuild(player, () => executePlatformUnlocked(player, ...args));
 }
 
-function executeUndo(player, ...args) {
-  return runExclusiveBuild(player, () => executeUndoUnlocked(player, ...args));
+function executeUndo(player) {
+  return runExclusiveBuild(player, () => restoreHistory(player));
 }
 
 // Active preview sessions: Map<playerId, { intervalId }>
@@ -220,7 +220,12 @@ function isValidEntity(entity) {
  */
 function runCommand(source, command) {
   try {
-    return Promise.resolve(source.runCommand(command));
+    const result = source.runCommand(command);
+    // A structure operation has no verifiable block-level no-op fallback.
+    if (result?.successCount === 0 && /^structure (save|load|delete) /.test(command)) {
+      throw new Error("Structure command did not succeed: " + command);
+    }
+    return Promise.resolve(result);
   } catch (err) {
     return Promise.reject(err);
   }
@@ -356,7 +361,10 @@ function handleDeviceUse(event) {
   if (deviceMenuCooldowns.has(player.id)) return;
   deviceMenuCooldowns.add(player.id);
   system.run(() => {
-    if (isValidEntity(player)) openMainMenu(player);
+    if (!isValidEntity(player)) return;
+    const job = buildJobs.get(player.id);
+    if (job) offerCancel(player, job);
+    else openMainMenu(player);
   });
   system.runTimeout(() => deviceMenuCooldowns.delete(player.id), 10);
 }
@@ -380,7 +388,8 @@ function openMainMenu(player) {
     .button("🐾 Pets & Companions\n§7Spawn Dog, Cat, Horse, Golem", "textures/items/bone")
     .button("✨ Enchant & Armour\n§7Enchant items, armour and tool kits, trims", "textures/items/book_enchanted")
     .button("🧰 Handy Helpers\n§7Ore detector, spawn spots, mining powers", "textures/items/iron_pickaxe")
-    .button("🎁 Get Extra Helper Device\n§7Give another wand to inventory", "textures/items/helper_device");
+    .button("🎁 Get Extra Helper Device\n§7Give another wand to inventory", "textures/items/helper_device")
+    .button("⭐ Favourites\n§7Your shortcuts", "textures/items/nether_star");
 
   form.show(player).then((response) => {
     if (response.canceled) return;
@@ -410,11 +419,12 @@ function openMainMenu(player) {
       case 7:
         openHandyHelpersMenu(player);
         break;
+      case 9: return openFavourites(player);
       case 8:
         giveExtraDevice(player);
         break;
     }
-  }).catch((e) => console.error("Main menu error: " + e));
+  }).catch((e) => player.sendMessage("§c" + e));
 }
 
 // ==========================================
@@ -458,6 +468,7 @@ function openGameModeMenu(player) {
 }
 
 function setDaytime(player) {
+  if (!editAllowed(player)) return;
   runCommand(player.dimension, "time set day").then(() => {
     player.sendMessage("§e☀️ Time set to Daytime! Enjoy the sunshine!§r");
     player.playSound("random.orb", { volume: 0.8, pitch: 1.2 });
@@ -465,6 +476,7 @@ function setDaytime(player) {
 }
 
 function setNighttime(player) {
+  if (!editAllowed(player)) return;
   runCommand(player.dimension, "time set night").then(() => {
     player.sendMessage("§b🌙 Time set to Nighttime! Look at the stars!§r");
     player.playSound("random.orb", { volume: 0.8, pitch: 0.8 });
@@ -472,6 +484,7 @@ function setNighttime(player) {
 }
 
 function clearWeather(player) {
+  if (!editAllowed(player)) return;
   runCommand(player.dimension, "weather clear").then(() => {
     player.sendMessage("§b🌤️ Weather cleared! The skies are bright and blue!§r");
     player.playSound("random.levelup", { volume: 0.7, pitch: 1.4 });
@@ -479,6 +492,7 @@ function clearWeather(player) {
 }
 
 function setCreative(player) {
+  if (!editAllowed(player)) return;
   runCommand(player, "gamemode creative @s").then(() => {
     player.sendMessage("§a🎨 Switched to Creative Mode! Fly and build anything!§r");
     player.playSound("random.levelup", { volume: 0.8, pitch: 1.5 });
@@ -486,6 +500,7 @@ function setCreative(player) {
 }
 
 function setSurvival(player) {
+  if (!editAllowed(player)) return;
   runCommand(player, "gamemode survival @s").then(() => {
     player.sendMessage("§c⚔️ Switched to Survival Mode! Have fun!§r");
     player.playSound("random.levelup", { volume: 0.8, pitch: 1.0 });
@@ -542,13 +557,15 @@ function healAndFeed(player) {
 }
 
 function clearNearbyMonsters(player) {
+  if (!editAllowed(player)) return;
   try {
     const loc = player.location;
     const dim = player.dimension;
     let count = 0;
+    const settings = policy();
     const entities = dim.getEntities({ location: loc, maxDistance: 35 });
     for (const entity of entities) {
-      if (HOSTILE_MOBS.has(entity.typeId)) {
+      if (HOSTILE_MOBS.has(entity.typeId) && !protectedPoint(settings, dim.id, entity.location)) {
         try {
           entity.remove();
           count++;
@@ -577,7 +594,7 @@ function escapeToSurface(player) {
         const block = dim.getBlock({ x: px, y: y, z: pz });
         // Water counts as a surface, so the rescue also works from the bottom of
         // an ocean, lake or flooded cave: the player comes up on top of the water.
-        if (block && !block.isAir && !LAVA_BLOCKS.has(block.typeId)) {
+        if (isLandingFloor(block)) {
           const above1 = dim.getBlock({ x: px, y: y + 1, z: pz });
           const above2 = dim.getBlock({ x: px, y: y + 2, z: pz });
           if (above1 && above1.isAir && above2 && above2.isAir) {
@@ -619,7 +636,7 @@ function findSafeSpotAbove(player, maxLift = 8) {
       const feet = dim.getBlock({ x: x, y: y, z: z });
       const head = dim.getBlock({ x: x, y: y + 1, z: z });
       const floor = dim.getBlock({ x: x, y: y - 1, z: z });
-      if (feet && feet.isAir && head && head.isAir && floor && !floor.isAir && !LIQUID_BLOCKS.has(floor.typeId)) {
+      if (feet && feet.isAir && head && head.isAir && isLandingFloor(floor, false)) {
         return { x: x + 0.5, y: y, z: z + 0.5 };
       }
     } catch (e) {
@@ -752,7 +769,11 @@ function openBuilderToolsMenu(player) {
     .button("📋 Copy & Paste\n§7Copy a build and place it somewhere else", "textures/items/paper")
     .button("🗿 Place a Statue\n§7Statues and pixel art made from models or pictures", "textures/items/armor_stand")
     .button("↩️ Undo Last Build/Hole\n§7Revert your last building action", "textures/ui/refresh")
-    .button("⬅️ Back to Main Menu\n§7Return to categories", "textures/ui/arrow_left");
+    .button("↪️ Redo")
+    .button("🪑 Place Furniture")
+    .button("📚 Blueprint Library")
+    .button("🛡️ World Protection")
+    .button("⬅️ Back to Main Menu", "textures/ui/arrow_left");
 
   form.show(player).then((response) => {
     if (response.canceled) return;
@@ -808,11 +829,15 @@ function openBuilderToolsMenu(player) {
       case 16:
         executeUndo(player);
         break;
-      case 17:
+      case 17: return executeRedo(player);
+      case 18: return openFurniture(player);
+      case 19: return openBlueprints(player);
+      case 20: return openProtection(player);
+      case 21:
         openMainMenu(player);
         break;
     }
-  }).catch((e) => console.error("Builder menu error: " + e));
+  }).catch((e) => player.sendMessage("§c" + e));
 }
 
 /**
@@ -848,7 +873,7 @@ function drawBoxOutline(dimension, bounds, particleName = "minecraft:villager_ha
 /**
  * Start 3D visual preview and prompt player with confirmation dialog
  */
-function startPreview(player, bounds, particleName, promptText, onConfirm) {
+function startPreview(player, bounds, particleName, promptText, onConfirm, adjust) {
   const id = player.id;
   const previous = activePreviews.get(id);
   if (previous) system.clearRun(previous.intervalId);
@@ -882,11 +907,11 @@ function startPreview(player, bounds, particleName, promptText, onConfirm) {
   player.playSound("random.orb", { volume: 0.8, pitch: 1.4 });
   player.sendMessage("§e✨ Visual Guide Active! Look at the glowing box in front of you.§r");
 
-  const confirmForm = new MessageFormData()
-    .title("✨ Visual Preview Guide")
-    .body(promptText + "\n\n§7Look in front of you to see the 3D glowing box outline in the world!§r")
-    .button1("✅ Confirm & Execute")
-    .button2("❌ Cancel");
+  const confirmForm = adjust
+    ? new ActionFormData().title("✨ Preview").body(promptText)
+        .button("✅ Build here").button("Move or rotate").button("Cancel")
+    : new MessageFormData().title("✨ Visual Preview Guide").body(promptText)
+        .button1("✅ Confirm & Execute").button2("❌ Cancel");
 
   system.runTimeout(() => {
     if (!isCurrent()) return;
@@ -897,6 +922,9 @@ function startPreview(player, bounds, particleName, promptText, onConfirm) {
     confirmForm.show(player).then((res) => {
       // An older form must never clear or execute a newer preview.
       if (!isCurrent()) return;
+      if (adjust && !res.canceled && res.selection === 1 && isValidEntity(player) && player.dimension.id === dimensionId) {
+        return adjust(isCurrent).finally(() => { if (isCurrent()) stop(); });
+      }
       stop();
       if (!isValidEntity(player)) return;
       if (!res.canceled && res.selection === 0) {
@@ -904,7 +932,7 @@ function startPreview(player, bounds, particleName, promptText, onConfirm) {
           player.sendMessage("§eYou changed dimensions after opening the preview. Open the builder again here.§r");
           return;
         }
-        onConfirm();
+        return onConfirm();
       } else {
         player.sendMessage("§7Action canceled.§r");
       }
@@ -999,22 +1027,6 @@ function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-/**
- * Returns a Y value the player can safely be placed at, or null if none was
- * found. World spawn reports Y as 32767 when the spawn height is "wherever the
- * ground happens to be", which is far outside the world and cannot be used.
- */
-function resolveStandableY(dimension, location) {
-  const range = getBuildRangeForDimension(dimension.id);
-  const y = Math.floor(Number(location.y));
-  if (Number.isFinite(y) && y >= range.min && y <= range.max) return y;
-  try {
-    const topBlock = dimension.getTopmostBlock({ x: Math.floor(location.x), z: Math.floor(location.z) });
-    if (topBlock) return Math.min(range.max - 1, topBlock.location.y + 1);
-  } catch (e) {}
-  return null;
-}
-
 function validateBuildBounds(player, bounds) {
   const range = getDimensionBuildRange(player);
   if (bounds.y1 < range.min || bounds.y2 > range.max) {
@@ -1046,13 +1058,193 @@ function getDimensionById(dimensionId) {
   return world.getDimension(String(dimensionId).replace(/^minecraft:/, ""));
 }
 
+const HISTORY_LIMIT = 5;
+let snapshotSequence = 0;
+const buildJobs = new Map();
+
+function historyFor(id) {
+  if (!undoHistory.has(id)) undoHistory.set(id, { undo: [], redo: [] });
+  return undoHistory.get(id);
+}
+
+async function saveSnapshot(player, dimension, bounds, type) {
+  const structureName = getUndoStructureName(player) + "_" + (++snapshotSequence);
+  const { x1, y1, z1, x2, y2, z2 } = bounds;
+  await runCommand(dimension, `structure save ${structureName} ${x1} ${y1} ${z1} ${x2} ${y2} ${z2} false memory true`);
+  return { type, bounds, structureName, dimensionId: dimension.id };
+}
+
+function discardSnapshot(record) {
+  return runCommand(getDimensionById(record.dimensionId), "structure delete " + record.structureName).catch(() => {});
+}
+
 async function captureUndoSnapshot(player, bounds, type) {
-  const structureName = getUndoStructureName(player);
-  const command = `structure save ${structureName} ${bounds.x1} ${bounds.y1} ${bounds.z1} ${bounds.x2} ${bounds.y2} ${bounds.z2} false memory true`;
-  const record = { type, bounds, structureName, dimensionId: player.dimension.id };
-  await runCommand(player.dimension, command);
-  undoHistory.set(player.id, record);
+  const dimension = player.dimension;
+  requireEdit(player, dimension.id, bounds);
+  const history = historyFor(player.id);
+  const record = await saveSnapshot(player, dimension, bounds, type);
+  history.undo.push(record);
+  const expired = history.redo.splice(0);
+  if (history.undo.length > HISTORY_LIMIT) expired.push(history.undo.shift());
+  for (const old of expired) await discardSnapshot(old);
   return record;
+}
+
+async function restoreHistory(player, redo = false) {
+  const history = historyFor(player.id);
+  const source = redo ? history.redo : history.undo;
+  const target = redo ? history.undo : history.redo;
+  const record = source[source.length - 1];
+  const verb = redo ? "redo" : "undo";
+  if (!record) return player.sendMessage(`§eNothing to ${verb}!§r`);
+  const { bounds, dimensionId, structureName, type } = record;
+  const dimension = getDimensionById(dimensionId);
+  const area = getBuildAreaName(player);
+  let added = false;
+  let inverse;
+  try {
+    requireEdit(player, dimensionId, bounds);
+    added = await loadBuildArea(dimension, bounds, area);
+    if (!isValidEntity(player)) return;
+    requireEdit(player, dimensionId, bounds);
+    if (!isAreaLoaded(dimension, bounds)) throw new Error("Move closer to the build and retry.");
+    inverse = await saveSnapshot(player, dimension, bounds, type);
+    await runCommand(dimension, `structure load ${structureName} ${bounds.x1} ${bounds.y1} ${bounds.z1}`);
+    source.pop();
+    target.push(inverse);
+    inverse = null;
+    await discardSnapshot(record);
+    player.sendMessage(`§a${redo ? "Redid" : "Undid"} ${type}. Undo: ${history.undo.length}  Redo: ${history.redo.length}§r`);
+    player.playSound("random.pop");
+  } catch (err) {
+    if (isValidEntity(player)) player.sendMessage(`§cCould not ${verb}: ${err}§r`);
+  } finally {
+    if (inverse) await discardSnapshot(inverse);
+    if (added) await removeTickingArea(dimension, area);
+  }
+}
+
+function executeRedo(player) {
+  return runExclusiveBuild(player, () => restoreHistory(player, true));
+}
+
+function showBuildProgress(player, job, done) {
+  const percent = Math.floor(done * 100 / job.total);
+  const bars = Math.floor(percent / 10);
+  try {
+    player.onScreenDisplay?.setActionBar(`§b${job.name} §a${"▌".repeat(bars)}§8${"▌".repeat(10-bars)} §f${percent}%` +
+      (percent < 100 ? " · Use wand to stop" : ""));
+  } catch (e) { /* A missing HUD must not interrupt the build. */ }
+}
+
+function offerCancel(player, job) {
+  new MessageFormData().title("Stop " + job.name + "?")
+    .body("Stop after this batch? Use Undo to restore the original blocks. Spawned entities may remain.")
+    .button1("Stop building").button2("Keep building").show(player).then(r => {
+      if (!r.canceled && r.selection === 0 && buildJobs.get(player.id) === job) job.cancelled = true;
+    }).catch(console.error);
+}
+
+async function runPlayerBuild(player, dimension, plan) {
+  const id = player.id;
+  const job = { name: plan.name, total: plan.commands.length, cancelled: false };
+  const batched = plan.batchSize && job.total > plan.batchSize;
+  if (batched) buildJobs.set(id, job);
+  try {
+    await runBuildCommands(dimension, plan.commands, plan.batchSize || 0, done => {
+      if (job.cancelled || !isValidEntity(player) || player.dimension.id !== dimension.id) {
+        throw new Error("Build cancelled");
+      }
+      requireEdit(player, dimension.id, plan.bounds);
+      if (batched) showBuildProgress(player, job, done);
+    });
+    if (batched) showBuildProgress(player, job, job.total);
+  } finally {
+    buildJobs.delete(id);
+  }
+}
+
+// Only operators can change the world policy. Protected plots cover all heights.
+function isOperator(player) {
+  return player.playerPermissionLevel === PlayerPermissionLevel.Operator;
+}
+
+function policy() {
+  const raw = world.getDynamicProperty("helper_policy");
+  return raw ? JSON.parse(raw) : { restricted: false, zones: [] };
+}
+
+function canUseEdits(player, settings = policy()) {
+  return player.playerPermissionLevel !== PlayerPermissionLevel.Visitor && (!settings.restricted || isOperator(player));
+}
+
+function protectedPlot(settings, dimensionId, b) {
+  return settings.zones.find(z => z.dimensionId === dimensionId &&
+    b.x1 <= z.x2 && b.x2 >= z.x1 && b.z1 <= z.z2 && b.z2 >= z.z1);
+}
+
+function requireEdit(player, dimensionId, bounds) {
+  const settings = policy();
+  if (!canUseEdits(player, settings)) throw new Error("You do not have permission to edit with Helper Tools.");
+  const plot = protectedPlot(settings, dimensionId, bounds);
+  if (plot) throw new Error("Protected area: " + plot.name);
+}
+
+function protectedPoint(settings, dimensionId, point) {
+  if (!settings.zones.length) return false;
+  const x = Math.floor(point.x), z = Math.floor(point.z);
+  return Boolean(protectedPlot(settings, dimensionId, { x1:x, x2:x, z1:z, z2:z }));
+}
+
+function writePolicy(player, change) {
+  if (!isOperator(player)) throw new Error("Operator access required.");
+  const settings = policy();
+  change(settings);
+  world.setDynamicProperty("helper_policy", JSON.stringify(settings));
+  player.sendMessage("§aWorld settings saved.§r");
+}
+
+function addProtectedPlot(player, name) {
+  const [a,b] = COPY_CORNER_KEYS.map(k => readPlayerJson(player, k, null));
+  if (!a || !b || a.dimensionId !== player.dimension.id || b.dimensionId !== a.dimensionId)
+    throw new Error("Mark both Copy & Paste corners in this dimension first.");
+  writePolicy(player, settings => {
+    if (!name || settings.zones.length >= 24 || settings.zones.some(z => z.name === name))
+      throw new Error("Choose a unique name. Maximum 24 areas.");
+    settings.zones.push({ name, dimensionId: a.dimensionId, x1:Math.min(a.x,b.x), x2:Math.max(a.x,b.x),
+      z1:Math.min(a.z,b.z), z2:Math.max(a.z,b.z) });
+  });
+}
+
+async function openProtection(player) {
+  const settings = policy();
+  const admin = isOperator(player);
+  const form = new ActionFormData().title("World protection")
+    .body(`Edits and game controls: ${settings.restricted ? "operators only" : "members and operators"}\nMark two corners in Copy & Paste to protect a plot at every height. Protected areas apply to everyone using Helper Tools.\n` +
+      (admin ? "Select a plot to remove protection." : "Only operators can change these settings."));
+  if (admin) form.button(settings.restricted ? "Allow members to edit" : "Restrict edits to operators").button("Protect marked plot");
+  for (const z of settings.zones) form.button(`${z.name} · ${dimensionLabel(z.dimensionId)}\n${z.x1}, ${z.z1} to ${z.x2}, ${z.z2}`);
+  form.button("Back");
+  const r = await form.show(player);
+  if (r.canceled) return;
+  if (!admin || r.selection === settings.zones.length + 2) return openBuilderToolsMenu(player);
+  if (r.selection === 0) return writePolicy(player, s => { s.restricted = !settings.restricted; });
+  if (r.selection === 1) {
+    const result = await new ModalFormData().title("Protect plot").textField("Area name", "Home").show(player);
+    if (!result.canceled) addProtectedPlot(player, cleanWaypointName(result.formValues[0]));
+    return;
+  }
+  const zone = settings.zones[r.selection - 2];
+  const answer = await new MessageFormData().title("Remove protection?").body(zone.name)
+    .button1("Remove").button2("Cancel").show(player);
+  if (!answer.canceled && answer.selection === 0)
+    writePolicy(player, s => { s.zones = s.zones.filter(z => JSON.stringify(z) !== JSON.stringify(zone)); });
+}
+
+function editAllowed(player) {
+  if (canUseEdits(player)) return true;
+  player.sendMessage("§eYou do not have access to this tool in this world.§r");
+  return false;
 }
 
 function isValidBlockId(blockId) {
@@ -1441,9 +1633,10 @@ function removeTickingArea(dimension, areaName) {
  * next game tick after every batch so that large plans (such as a whole
  * village) are spread over several ticks instead of stalling one.
  */
-async function runBuildCommands(dimension, commands, batchSize = 0) {
+async function runBuildCommands(dimension, commands, batchSize = 0, checkBatch) {
   for (let i = 0; i < commands.length; i++) {
     if (batchSize > 0 && i > 0 && i % batchSize === 0) await nextTick();
+    if (checkBatch && (i === 0 || (batchSize && i % batchSize === 0))) checkBatch(i);
     // Filtered fills use the same verified no-op check as other builds.
     // Unloaded chunks and failed edits must still stop the operation.
     await runBlockCommand(dimension, commands[i]);
@@ -1456,6 +1649,8 @@ function executeBuildPlanUnlocked(player, plan, actionType, successMessage, soun
     return;
   }
   if (!validateBuildBounds(player, plan.bounds)) return;
+  try { requireEdit(player, plan.dimensionId, plan.bounds); }
+  catch (err) { player.sendMessage("§c" + err); return false; }
   player.sendMessage(`§e🏗️ Building ${plan.name}...§r`);
   let snapshotSaved = false;
   const dimension = player.dimension;
@@ -1463,10 +1658,14 @@ function executeBuildPlanUnlocked(player, plan, actionType, successMessage, soun
   let areaAdded = false;
   return loadBuildArea(dimension, plan.bounds, areaName).then((added) => {
     areaAdded = added;
+    if (!isValidEntity(player) || player.dimension.id !== dimension.id) {
+      throw new Error("Player left the build dimension while the area loaded.");
+    }
+    if (!isAreaLoaded(dimension, plan.bounds)) throw new Error("Some build chunks are still unloaded.");
     return captureUndoSnapshot(player, plan.bounds, actionType);
-  }).then(async (record) => {
+  }).then(async () => {
     snapshotSaved = true;
-    await runBuildCommands(getDimensionById(record.dimensionId), plan.commands, plan.batchSize || 0);
+    await runPlayerBuild(player, dimension, plan);
   }).finally(() => {
     if (areaAdded) return removeTickingArea(dimension, areaName);
   }).then(() => {
@@ -1474,12 +1673,14 @@ function executeBuildPlanUnlocked(player, plan, actionType, successMessage, soun
     player.playSound(sound, { volume: 1.0, pitch: 1.1 });
     return true;
   }).catch((err) => {
+    if (!isValidEntity(player)) return false;
     if (!snapshotSaved) {
       // Nothing was changed, and Undo still holds the previous build, so do not suggest it.
       player.sendMessage(`§cCould not save an undo snapshot of this area, so nothing was built: ${err}§r`);
       return false;
     }
-    player.sendMessage(`§cBuild stopped because a command failed: ${err}§r`);
+    if (err.message === "Build cancelled") player.sendMessage("§eBuild cancelled. Completed batches remain in place.§r");
+    else player.sendMessage(`§cBuild stopped because a command failed: ${err}§r`);
     player.sendMessage("§eUse Undo Last Build to restore the area.§r");
     return false;
   });
@@ -1501,13 +1702,9 @@ function openDigHoleMenu(player) {
     const bounds = calculateBounds(player, w, l, d, "down");
 
     if (showGuide) {
-      startPreview(
-        player,
-        bounds,
-        "minecraft:wax_particle",
-        `Do you want to dig a ${w}x${d}x${l} hole here?`,
-        () => executeDigHole(player, bounds, w, d, l, hollow)
-      );
+      const plan = { bounds };
+      previewPlan(player, plan, `Do you want to dig a ${w}x${d}x${l} hole here?`,
+        () => executeDigHole(player, plan.bounds, w, d, l, hollow), p => ({ bounds: calculateBounds(p, w, l, d, "down") }));
     } else {
       executeDigHole(player, bounds, w, d, l, hollow);
     }
@@ -1569,13 +1766,9 @@ function openFillBlocksMenu(player) {
     const bounds = calculateBounds(player, w, l, h, direction.key);
 
     if (showGuide) {
-      startPreview(
-        player,
-        bounds,
-        "minecraft:villager_happy",
-        `Do you want to build a ${w}x${h}x${l} structure with ${selectedBlock}, ${direction.description}?`,
-        () => executeFillBlocks(player, bounds, selectedBlock, w, h, l, style)
-      );
+      const plan = { bounds };
+      previewPlan(player, plan, `Do you want to build a ${w}x${h}x${l} structure with ${selectedBlock}, ${direction.description}?`,
+        () => executeFillBlocks(player, plan.bounds, selectedBlock, w, h, l, style), p => ({ bounds: calculateBounds(p, w, l, h, direction.key) }));
     } else {
       executeFillBlocks(player, bounds, selectedBlock, w, h, l, style);
     }
@@ -1618,25 +1811,12 @@ function openLevelGroundMenu(player) {
     const r = Math.round(radius);
     const floorBlock = surfaces[surfaceIdx].id;
 
-    const loc = player.location;
-    const px = Math.floor(loc.x);
-    const py = Math.floor(loc.y);
-    const pz = Math.floor(loc.z);
-
-    const bounds = {
-      x1: px - r, x2: px + r,
-      y1: py - 1, y2: py + 10,
-      z1: pz - r, z2: pz + r
-    };
+    const bounds = centredBounds(player, r, 11);
 
     if (showGuide) {
-      startPreview(
-        player,
-        bounds,
-        "minecraft:villager_happy",
-        `Do you want to flatten a ${r}-block radius area around you with ${floorBlock}?`,
-        () => executeLevelGround(player, bounds, r, floorBlock)
-      );
+      const plan = { bounds };
+      previewPlan(player, plan, `Do you want to flatten a ${r}-block radius area here with ${floorBlock}?`,
+        () => executeLevelGround(player, plan.bounds, r, floorBlock), p => ({ bounds: centredBounds(p, r, 11) }));
     } else {
       executeLevelGround(player, bounds, r, floorBlock);
     }
@@ -1679,25 +1859,12 @@ function openPlatformMenu(player) {
     const half = Math.floor((s - 1) / 2);
     const blockId = platformBlocks[blockIdx].id;
 
-    const loc = player.location;
-    const px = Math.floor(loc.x);
-    const py = Math.floor(loc.y) - 1;
-    const pz = Math.floor(loc.z);
-
-    const bounds = {
-      x1: px - half, x2: px + half,
-      y1: py, y2: py,
-      z1: pz - half, z2: pz + half
-    };
+    const bounds = centredBounds(player, half, 0);
 
     if (showGuide) {
-      startPreview(
-        player,
-        bounds,
-        "minecraft:villager_happy",
-        `Do you want to place a ${s}x${s} platform under your feet?`,
-        () => executePlatform(player, bounds, s, blockId)
-      );
+      const plan = { bounds };
+      previewPlan(player, plan, `Do you want to place a ${s}x${s} platform here?`,
+        () => executePlatform(player, plan.bounds, s, blockId), p => ({ bounds: centredBounds(p, half, 0) }));
     } else {
       executePlatform(player, bounds, s, blockId);
     }
@@ -1728,14 +1895,12 @@ function openBaseBuilderMenu(player) {
     if (response.selection === BASE_TEMPLATES.length) return openBuilderToolsMenu(player);
     const template = BASE_TEMPLATES[response.selection];
     if (!template) return;
-    const plan = createBaseTemplatePlan(player, template.key);
+    const factory = anchor => createBaseTemplatePlan(anchor, template.key);
+    const plan = factory(player);
     if (!plan || !validateBuildBounds(player, plan.bounds)) return;
-    startPreview(
-      player,
-      plan.bounds,
-      "minecraft:villager_happy",
+    previewPlan(player, plan,
       `${template.name}\n${template.description}\n\nBuild this template here?`,
-      () => executeBuildPlan(player, plan, `base_${template.key}`, `🏠 ${template.name} completed!`, "dig.wood")
+      () => executeBuildPlan(player, plan, `base_${template.key}`, `🏠 ${template.name} completed!`, "dig.wood"), factory
     );
   }).catch((e) => console.error("Base builder menu error: " + e));
 }
@@ -2932,10 +3097,13 @@ const VILLAGE_LAYOUTS = [
     done: "🏘️ Modern village completed! Four houses, apartments, a cafe, two farms and a well await." },
   { key: "city", name: "🏙️ Modern City (skyscrapers, mall, park)", title: "Modern City", lots: CITY_LOTS, clearHeight: CITY_CLEAR_HEIGHT,
     summary: "five skyscrapers up to twelve storeys with bubble-column lifts, a shopping mall, a city hall, a restaurant with a rooftop terrace, and a park with a fountain",
-    done: "🏙️ Modern city completed! Ride the lifts in the towers (door in, float up, door out) and look for the beacon on the tallest one." }
+    done: "🏙️ Modern city completed! Ride the lifts in the towers (door in, float up, door out) and look for the beacon on the tallest one." },
+  { key: "generated", name: "🌆 Random City", title: "Random City", clearHeight: CITY_CLEAR_HEIGHT,
+    summary: "a new arrangement of five towers, a park, mall, restaurant and city hall",
+    done: "🌆 Your new city is ready!" }
 ];
 
-function createVillagePlan(player, paletteIndex = 0, prepareGround = true, layoutKey = "village", furniture = true) {
+function createVillagePlan(player, paletteIndex = 0, prepareGround = true, layoutKey = "village", furniture = true, seed = 1) {
   const palette = VILLAGE_PALETTES[paletteIndex] || VILLAGE_PALETTES[0];
   const layout = VILLAGE_LAYOUTS.find((l) => l.key === layoutKey) || VILLAGE_LAYOUTS[0];
   const b = VILLAGE_SHARED_BLOCKS;
@@ -2948,7 +3116,9 @@ function createVillagePlan(player, paletteIndex = 0, prepareGround = true, layou
     pushLargeFill(q, c, 0, 0, 0, end, 0, end, b.grass);
   }
   drawVillageRoads(c, q, b, palette);
-  for (const lot of layout.lots) {
+  const lots = layout.key === "generated" ? cityLots(seed) : layout.lots;
+  if (layout.key === "generated") drawPedestrianStreet(c, q, seed, b);
+  for (const lot of lots) {
     const builder = new VillageBuilder(createLotContext(c, lot.col, lot.row, lot.facing, lot.width), palette, b, { furniture });
     lot.draw(builder);
     q.push(...builder.q);
@@ -2958,6 +3128,7 @@ function createVillagePlan(player, paletteIndex = 0, prepareGround = true, layou
   plan.batchSize = VILLAGE_BATCH_SIZE;
   plan.palette = palette.name;
   plan.layout = layout.key;
+  if (layout.key === "generated") plan.seed = seed;
   return plan;
 }
 
@@ -2968,21 +3139,30 @@ function openVillageBuilderMenu(player) {
     .dropdown("Colour scheme:", VILLAGE_PALETTES.map((palette) => palette.name), { defaultValueIndex: 0 })
     .toggle("🪑 Use Helper Tools furniture (chairs, sofas, TVs, lamps)", { defaultValue: true })
     .toggle("Flatten and prepare the ground first (recommended)", { defaultValue: true })
-    .toggle("✨ Show 3D Glowing Preview Guide First", { defaultValue: true });
+    .toggle("✨ Show 3D Glowing Preview Guide First", { defaultValue: true })
+    .textField("Random City seed (optional, up to 9 digits)", "Blank for a new city");
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [layoutIndex, paletteIndex, furniture, prepareGround, showGuide] = response.formValues;
     const layout = VILLAGE_LAYOUTS[layoutIndex] || VILLAGE_LAYOUTS[0];
-    const plan = createVillagePlan(player, Number(paletteIndex), Boolean(prepareGround), layout.key, Boolean(furniture));
+    const requested = String(response.formValues[5] ?? "").trim();
+    if (layout.key === "generated" && requested && !/^\d{1,9}$/.test(requested)) {
+      player.sendMessage("§eUse up to nine digits for the city seed, or leave it blank.");
+      return;
+    }
+    const seed = requested ? Number(requested) : Math.floor(Math.random() * 1000000000);
+    const factory = anchor => createVillagePlan(anchor, Number(paletteIndex), Boolean(prepareGround), layout.key, Boolean(furniture), seed);
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => {
+      if (layout.key === "generated") player.sendMessage("§bCity seed: " + seed);
       player.sendMessage(`§eThe ${layout.title.toLowerCase()} is built over a few seconds. Please stay in this dimension.§r`);
       executeBuildPlan(player, plan, layout.key, layout.done, "dig.wood");
     };
     const prompt = `Build a ${VILLAGE_SIZE}×${VILLAGE_SIZE} ${layout.title.toLowerCase()} (${plan.palette}) here?\n\n` +
-      `It has ${layout.summary}. ` +
+      (layout.key === "generated" ? `Seed ${seed}. ` : "") + `It has ${layout.summary}. ` +
       (prepareGround ? "The ground inside the box is flattened first." : "The ground is left as it is, so pick flat land.");
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", prompt, confirm);
+    if (showGuide) previewPlan(player, plan, prompt, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Village builder menu error: " + e));
 }
@@ -3276,12 +3456,13 @@ function openHouseStyleMenu(player, design) {
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [paletteIndex, furniture, showGuide] = response.formValues;
-    const plan = createHouseDesignPlan(player, design.key, Number(paletteIndex), Boolean(furniture));
+    const factory = anchor => createHouseDesignPlan(anchor, design.key, Number(paletteIndex), Boolean(furniture));
+    const plan = factory(player);
     if (!plan || !validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, `house_${design.key}`, `🏡 ${design.name} completed in the ${plan.palette} style!`, "dig.wood");
     if (showGuide) {
-      startPreview(player, plan.bounds, "minecraft:villager_happy",
-        `${design.name}\n${design.description}\nStyle: ${plan.palette}\n\nBuild this house here?`, confirm);
+      previewPlan(player, plan,
+        `${design.name}\n${design.description}\nStyle: ${plan.palette}\n\nBuild this house here?`, confirm, factory);
     } else {
       confirm();
     }
@@ -3586,12 +3767,13 @@ function openShapeOptionsMenu(player, shape) {
     });
     const hollow = Boolean(values[2 + shape.sizes.length]);
     const showGuide = values[3 + shape.sizes.length];
-    const plan = createShapePlan(player, shape.key, params, blockId, hollow);
+    const factory = anchor => createShapePlan(anchor, shape.key, params, blockId, hollow);
+    const plan = factory(player);
     if (!plan || !validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, `shape_${shape.key}`, `🔷 ${plan.name} completed! (${plan.summary}, ${plan.commands.length} fills of ${blockId})`);
     if (showGuide) {
-      startPreview(player, plan.bounds, "minecraft:villager_happy",
-        `Build a ${plan.name.toLowerCase()} (${plan.summary}) with ${blockId}?`, confirm);
+      previewPlan(player, plan,
+        `Build a ${plan.name.toLowerCase()} (${plan.summary}) with ${blockId}?`, confirm, factory);
     } else {
       confirm();
     }
@@ -3609,13 +3791,14 @@ function openBeaconBuilderMenu(player) {
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [materialIndex, levels, beamIndex, clearSky, showGuide] = response.formValues;
-    const plan = createBeaconPlan(player, Number(levels), Number(materialIndex), Number(beamIndex), Boolean(clearSky));
+    const factory = anchor => createBeaconPlan(anchor, Number(levels), Number(materialIndex), Number(beamIndex), Boolean(clearSky));
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, "beacon",
       `✨ Beacon completed on a ${plan.levels}-level ${plan.material.replace(/ \S+$/, "")} pyramid! Tap it to choose its power.`, "random.levelup");
     const prompt = `Build a ${plan.levels}-level beacon pyramid (${plan.material}, ${plan.beam.toLowerCase()}) here?` +
       (clearSky ? "\n\nThe column straight above the beacon is cleared so its beam can reach the sky." : "\n\nThe beam only shows if nothing solid is above the beacon.");
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", prompt, confirm);
+    if (showGuide) previewPlan(player, plan, prompt, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Beacon menu error: " + e));
 }
@@ -3700,12 +3883,13 @@ function openPoolBuilderMenu(player) {
     const [width, length, depth, tileIndex, deckIndex, lights, divingBoard, showGuide] = response.formValues;
     const tile = POOL_TILES[tileIndex] || POOL_TILES[0];
     const deck = POOL_DECKS[deckIndex] || POOL_DECKS[0];
-    const plan = createPoolPlan(player, width, length, depth, tile.id, deck.id, Boolean(lights), Boolean(divingBoard));
+    const factory = anchor => createPoolPlan(anchor, width, length, depth, tile.id, deck.id, Boolean(lights), Boolean(divingBoard));
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, "pool", `🏊 ${plan.width}×${plan.length} swimming pool completed! Dive in!`, "random.splash");
     const prompt = `Build a ${plan.width}×${plan.length} pool, ${plan.depth} deep, with ${tile.name} tiles` +
       `${deck.id ? ` and a ${deck.name} deck` : ""}?\n\nIt is sunk into the ground so the water is level with the surface.`;
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", prompt, confirm);
+    if (showGuide) previewPlan(player, plan, prompt, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Pool menu error: " + e));
 }
@@ -3753,12 +3937,13 @@ function openDrainLiquidMenu(player) {
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [radius, choiceIndex, showGuide] = response.formValues;
-    const plan = createDrainPlan(player, Number(radius), Number(choiceIndex));
+    const factory = p => createDrainPlan(p, Number(radius), Number(choiceIndex));
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, "drain",
-      `🌊 Removed all ${plan.label} within ${plan.radius} blocks of you! Liquid outside that area may flow back in.`, "random.splash");
-    const prompt = `Remove all ${plan.label} within ${plan.radius} blocks of you (the glowing box)?\n\nUse Undo Last Build to put it back.`;
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:wax_particle", prompt, confirm);
+      `🌊 Removed all ${plan.label} in the selected area (radius ${plan.radius})! Liquid outside that area may flow back in.`, "random.splash");
+    const prompt = `Remove all ${plan.label} in the selected area (radius ${plan.radius}) (the glowing box)?\n\nUse Undo Last Build to put it back.`;
+    if (showGuide) previewPlan(player, plan, prompt, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Drain menu error: " + e));
 }
@@ -4661,7 +4846,7 @@ const CONTRAPTIONS = [
     key: "street_lamps", name: "🌃 Night Lamps", description: "Lamp posts that switch on at night",
     fields: [{ type: "slider", key: "radius", label: "Area around you (blocks):", min: 6, max: 30, step: 1, defaultValue: 12 }],
     create: (player, v) => createStreetLampPlan(player, v.radius),
-    prompt: (plan) => `Place ${plan.count} night lamps within ${plan.radius} blocks of you?`,
+    prompt: (plan) => `Place ${plan.count} night lamps in the selected area (radius ${plan.radius})?`,
     success: (plan) => `🌃 Placed ${plan.count} night lamps! They light up by themselves when it gets dark.`,
     empty: "No open ground for lamp posts was found around you."
   },
@@ -4788,7 +4973,8 @@ function openContraptionOptionsMenu(player, contraption) {
       values[field.key] = field.type === "toggle" ? Boolean(raw[i]) : Math.round(Number(raw[i]));
     });
     const showGuide = raw[contraption.fields.length];
-    const plan = contraption.create(player, values);
+    const factory = anchor => contraption.create(anchor, values);
+    const plan = factory(player);
     if (!plan) {
       player.sendMessage(`§e${contraption.empty || "Nothing to build here."}§r`);
       return;
@@ -4799,7 +4985,7 @@ function openContraptionOptionsMenu(player, contraption) {
         if (built && contraption.after && isValidEntity(player)) contraption.after(player, values, plan);
       });
     };
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", contraption.prompt(plan), confirm);
+    if (showGuide) previewPlan(player, plan, contraption.prompt(plan), confirm, factory);
     else confirm();
   }).catch((e) => console.error("Contraption options error: " + e));
 }
@@ -4847,10 +5033,11 @@ function openBridgeBuilderMenu(player) {
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [materialIndex, width, length, addRailings, railingIndex, showGuide] = response.formValues;
-    const plan = createBridgePlan(player, Math.round(width), Math.round(length), materials[materialIndex].id, addRailings, railings[railingIndex].id);
+    const factory = anchor => createBridgePlan(anchor, Math.round(width), Math.round(length), materials[materialIndex].id, addRailings, railings[railingIndex].id);
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, "bridge", `🌉 ${plan.width}×${plan.length} bridge completed!`, "dig.wood");
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", `Build this ${plan.width}×${plan.length} bridge?`, confirm);
+    if (showGuide) previewPlan(player, plan, `Build this ${plan.width}×${plan.length} bridge?`, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Bridge builder menu error: " + e));
 }
@@ -4887,10 +5074,11 @@ function openStairBuilderMenu(player, direction) {
   form.show(player).then((response) => {
     if (response.canceled) return;
     const [materialIndex, width, steps, clearHeadroom, showGuide] = response.formValues;
-    const plan = createStairPlan(player, Math.round(width), Math.round(steps), materials[materialIndex].id, direction, clearHeadroom);
+    const factory = anchor => createStairPlan(anchor, Math.round(width), Math.round(steps), materials[materialIndex].id, direction, clearHeadroom);
+    const plan = factory(player);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const confirm = () => executeBuildPlan(player, plan, "stairs", `🪜 ${plan.steps}-step staircase built ${label.toLowerCase()}!`);
-    if (showGuide) startPreview(player, plan.bounds, "minecraft:villager_happy", `Build these ${plan.steps} steps ${label.toLowerCase()}?`, confirm);
+    if (showGuide) previewPlan(player, plan, `Build these ${plan.steps} steps ${label.toLowerCase()}?`, confirm, factory);
     else confirm();
   }).catch((e) => console.error("Stair builder menu error: " + e));
 }
@@ -4945,16 +5133,17 @@ function getCleanupCategory(typeId, options) {
 
 function findCleanupTargets(player, radius, options) {
   const targets = [];
+  const settings = policy();
   const counts = new Map();
   const entities = player.dimension.getEntities({ location: player.location, maxDistance: radius });
   for (const entity of entities) {
     const category = getCleanupCategory(entity.typeId, options);
-    if (!category) continue;
+    if (!category || protectedPoint(settings, player.dimension.id, entity.location)) continue;
     if (entity.typeId === "minecraft:item") {
       try {
         const item = entity.getComponent("item");
-        if (item && item.itemStack && item.itemStack.typeId === ITEM_ID) continue;
-      } catch (e) {}
+        if (!item?.itemStack || item.itemStack.typeId === ITEM_ID) continue;
+      } catch (e) { continue; }
     }
     targets.push(entity);
     counts.set(category, (counts.get(category) || 0) + 1);
@@ -4964,7 +5153,9 @@ function findCleanupTargets(player, radius, options) {
 
 function confirmAreaCleanup(player, radius, options) {
   try {
+    const dimensionId = player.dimension.id;
     const preview = findCleanupTargets(player, radius, options);
+    const approvedIds = new Set(preview.targets.map(entity => entity.id));
     const summary = preview.counts.size
       ? Array.from(preview.counts.entries()).map(([category, count]) => `• ${category}: ${count}`).join("\n")
       : "Nothing matching your choices was found.";
@@ -4977,18 +5168,25 @@ function confirmAreaCleanup(player, radius, options) {
       .button1("✅ Clean Up")
       .button2("❌ Cancel");
     form.show(player).then((response) => {
-      if (!response.canceled && response.selection === 0) executeAreaCleanup(player, radius, options);
+      if (response.canceled || response.selection !== 0 || !isValidEntity(player)) return;
+      if (player.dimension.id !== dimensionId) {
+        player.sendMessage("§eCleanup cancelled because you changed dimensions.§r");
+        return;
+      }
+      executeAreaCleanup(player, radius, options, approvedIds);
     }).catch((e) => console.error("Cleanup confirmation error: " + e));
   } catch (err) {
     player.sendMessage(`§cCould not scan this area: ${err}§r`);
   }
 }
 
-function executeAreaCleanup(player, radius, options) {
+function executeAreaCleanup(player, radius, options, approvedIds) {
+  if (!editAllowed(player)) return;
   try {
     const cleanup = findCleanupTargets(player, radius, options);
     let removed = 0;
     for (const entity of cleanup.targets) {
+      if (!approvedIds.has(entity.id)) continue;
       try { entity.remove(); removed++; } catch (e) {}
     }
     player.sendMessage(`§a🧹 Area cleaned! Removed ${removed} selected objects within ${radius} blocks.§r`);
@@ -4999,6 +5197,7 @@ function executeAreaCleanup(player, radius, options) {
 }
 
 async function lightUpArea(player) {
+  if (!editAllowed(player)) return;
   try {
     const loc = player.location;
     const px = Math.floor(loc.x);
@@ -5006,11 +5205,13 @@ async function lightUpArea(player) {
     const pz = Math.floor(loc.z);
     const dim = player.dimension;
 
+    const settings = policy();
     let torchCount = 0;
     for (let dx = -12; dx <= 12; dx += 6) {
       for (let dz = -12; dz <= 12; dz += 6) {
         const tx = px + dx;
         const tz = pz + dz;
+        if (protectedPoint(settings, dim.id, { x: tx, z: tz })) continue;
         for (let ty = py + 3; ty >= py - 3; ty--) {
           try {
             const block = dim.getBlock({ x: tx, y: ty, z: tz });
@@ -5029,32 +5230,6 @@ async function lightUpArea(player) {
   } catch (err) {
     player.sendMessage(`§cError lighting area: ${err}§r`);
   }
-}
-
-function executeUndoUnlocked(player) {
-  const lastAction = undoHistory.get(player.id);
-  if (!lastAction || !lastAction.structureName || !lastAction.bounds || !lastAction.dimensionId) {
-    player.sendMessage("§e[Helper Tools] Nothing to undo!§r");
-    return;
-  }
-
-  const undoDimension = getDimensionById(lastAction.dimensionId);
-  const loadCmd = `structure load ${lastAction.structureName} ${lastAction.bounds.x1} ${lastAction.bounds.y1} ${lastAction.bounds.z1}`;
-  const areaName = getBuildAreaName(player);
-  let areaAdded = false;
-  return loadBuildArea(undoDimension, lastAction.bounds, areaName).then((added) => {
-    areaAdded = added;
-    return runCommand(undoDimension, loadCmd);
-  }).finally(() => {
-    if (areaAdded) return removeTickingArea(undoDimension, areaName);
-  }).then(async () => {
-    undoHistory.delete(player.id);
-    await runCommand(undoDimension, `structure delete ${lastAction.structureName}`).catch(() => {});
-    player.sendMessage("§a↩️ Undid your last build action!§r");
-    player.playSound("random.pop", { volume: 1.0, pitch: 1.0 });
-  }).catch((err) => {
-    player.sendMessage(`§cError undoing action: ${err}§r`);
-  });
 }
 
 // ==========================================
@@ -5143,34 +5318,14 @@ function teleportToSpawn(player) {
     const sDim = player.getDynamicProperty("saved_spawn_dim");
 
     if (sx !== undefined && sy !== undefined && sz !== undefined) {
-      const targetDim = sDim ? getDimensionById(sDim) : player.dimension;
-      player.teleport({ x: sx + 0.5, y: sy, z: sz + 0.5 }, { dimension: targetDim });
-      player.sendMessage(`§b🚀 Teleported to your saved travel point (${sx}, ${sy}, ${sz})!§r`);
-      player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
-      return;
+      return teleportToCoordinates(player, { x: sx, y: sy, z: sz }, sDim ? getDimensionById(sDim) : player.dimension);
     }
-
-    const spawnLoc = player.getSpawnPoint();
-    if (spawnLoc) {
-      const bedY = resolveStandableY(spawnLoc.dimension, spawnLoc);
-      if (bedY !== null) {
-        player.teleport({ x: Math.floor(spawnLoc.x) + 0.5, y: bedY, z: Math.floor(spawnLoc.z) + 0.5 }, { dimension: spawnLoc.dimension });
-        player.sendMessage(`§b🚀 Teleported to spawn point (${Math.floor(spawnLoc.x)}, ${bedY}, ${Math.floor(spawnLoc.z)})!§r`);
-        player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
-        return;
-      }
-    }
-
-    const defSpawn = world.getDefaultSpawnLocation();
-    const overworld = world.getDimension("overworld");
-    const spawnY = resolveStandableY(overworld, defSpawn);
-    if (spawnY === null) {
-      player.sendMessage("§eCould not work out a safe height for the world spawn. Use 📍 Set Spawn Point Here to save your own travel point.§r");
-      return;
-    }
-    player.teleport({ x: Math.floor(defSpawn.x) + 0.5, y: spawnY, z: Math.floor(defSpawn.z) + 0.5 }, { dimension: overworld });
-    player.sendMessage(`§b🚀 Teleported to world spawn (${Math.floor(defSpawn.x)}, ${spawnY}, ${Math.floor(defSpawn.z)})!§r`);
-    player.playSound("mob.endermen.portal", { volume: 0.9, pitch: 1.0 });
+    const spawn = player.getSpawnPoint();
+    if (spawn) return teleportToCoordinates(player, spawn, spawn.dimension);
+    // World spawn may use 32767 as a sentinel for the surface.
+    const { x, y, z } = world.getDefaultSpawnLocation();
+    const range = getBuildRangeForDimension("overworld");
+    return teleportToCoordinates(player, { x, y: y >= range.min && y <= range.max ? y : undefined, z }, world.getDimension("overworld"));
   } catch (err) {
     player.sendMessage(`§cCould not teleport to spawn: ${err}§r`);
   }
@@ -5232,7 +5387,17 @@ const ARRIVAL_OFFSETS = [
   { x: 6, z: 6 }, { x: -6, z: 6 }, { x: 6, z: -6 }, { x: -6, z: -6 }
 ];
 
-const LAVA_BLOCKS = new Set(["minecraft:lava", "minecraft:flowing_lava"]);
+const UNSAFE_FLOORS = new Set([
+  "minecraft:lava", "minecraft:flowing_lava", "minecraft:fire", "minecraft:soul_fire",
+  "minecraft:magma", "minecraft:cactus", "minecraft:campfire", "minecraft:soul_campfire",
+  "minecraft:powder_snow", "minecraft:sweet_berry_bush", "minecraft:wither_rose"
+]);
+
+function isLandingFloor(block, allowWater = true) {
+  if (!block || block.isAir || UNSAFE_FLOORS.has(block.typeId)) return false;
+  if (LIQUID_BLOCKS.has(block.typeId)) return allowWater;
+  return block.isSolid !== false;
+}
 
 // Chunk radius of the temporary ticking area, and how long to let it load.
 const TRAVEL_AREA_RADIUS = 2;
@@ -5511,7 +5676,7 @@ async function teleportToCoordinates(player, coordinates, targetDimension) {
   const x = clampNumber(Math.floor(coordinates.x), -WORLD_EDGE, WORLD_EDGE);
   const z = clampNumber(Math.floor(coordinates.z), -WORLD_EDGE, WORLD_EDGE);
   const requestedY = Number.isFinite(coordinates.y)
-    ? clampNumber(Math.floor(coordinates.y), range.min + 1, range.max - 2) : null;
+    ? clampNumber(Math.floor(coordinates.y), range.min + 1, range.max - 1) : null;
   const areaName = getTravelAreaName(player);
   let areaCreated = false;
   try {
@@ -5556,6 +5721,14 @@ function findArrivalSpot(dimension, x, z, requestedY) {
   return null;
 }
 
+function* landingHeights(start, lowest, requested) {
+  // Prefer the requested storey even if the roof is also walkable.
+  if (requested !== null) yield requested;
+  for (let y = start; y >= lowest; y--) {
+    if (y !== requested) yield y;
+  }
+}
+
 /**
  * Scans a column downwards for solid, non-lava footing with two air blocks
  * above it. Returns null when the chunk is not loaded yet or the column has
@@ -5570,7 +5743,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
   if (requestedY !== null) {
     // Underground destination: search around the reported height so the player
     // lands inside the structure instead of on the surface far above it.
-    startY = Math.min(range.max - 2, requestedY + 4);
+    startY = Math.min(range.max - 1, requestedY + 4);
     lowestY = Math.max(range.min + 1, requestedY - 24);
   } else if (isNether) {
     startY = NETHER_CEILING_SCAN_Y;
@@ -5590,7 +5763,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
     lowestY = range.min + 1;
   }
 
-  for (let y = startY; y >= lowestY; y--) {
+  for (const y of landingHeights(startY, lowestY, requestedY)) {
     try {
       const floor = dimension.getBlock({ x: x, y: y - 1, z: z });
       const feet = dimension.getBlock({ x: x, y: y, z: z });
@@ -5598,7 +5771,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
       if (!floor || !feet || !head) return null;
       if (!feet.isAir || !head.isAir) continue;
       // Water is fine to land on - the player just swims. Lava is not.
-      if (floor.isAir || LAVA_BLOCKS.has(floor.typeId)) continue;
+      if (!isLandingFloor(floor)) continue;
       return { x: x, y: y, z: z };
     } catch (e) {
       return null;
@@ -6479,6 +6652,7 @@ function openMapDisplayMenu(player) {
 }
 
 function setCoordinatesShown(player, shown) {
+  if (!editAllowed(player)) return;
   return runCommand(player.dimension, `gamerule showcoordinates ${shown}`).then(() => {
     player.sendMessage(shown ? "§a🧭 Coordinates are now shown on screen.§r" : "§a🙈 Coordinates are now hidden.§r");
   }).catch((e) => player.sendMessage(`§cCould not change the coordinates display: ${e}§r`));
@@ -6627,10 +6801,12 @@ function touchesNaturalCrown(dimension, positions) {
 
 function breakBlocksWithDrops(dimension, positions) {
   let broken = 0;
+  const settings = policy();
   for (const p of positions) {
+    if (protectedPoint(settings, dimension.id, p)) continue;
     try {
-      dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air destroy`);
-      broken++;
+      const result = dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air destroy`);
+      if (result?.successCount !== 0) broken++;
     } catch (e) {}
   }
   return broken;
@@ -6658,23 +6834,23 @@ function mineVein(player, dimension, start, family) {
   return broken;
 }
 
-/** Takes one item of `typeId` from the player's inventory; false when they have none. */
-function takeOneItem(player, typeId) {
-  try {
-    const container = player.getComponent("inventory").container;
-    for (let i = 0; i < container.size; i++) {
-      const item = container.getItem(i);
-      if (!item || item.typeId !== typeId) continue;
-      if (item.amount > 1) {
-        item.amount -= 1;
-        container.setItem(i, item);
-      } else {
-        container.setItem(i);
-      }
-      return true;
+// Run the synchronous placement before charging the seed. A refused command
+// must leave the original stack (including its metadata) untouched.
+function plantWithSeed(player, typeId, plant) {
+  if (isCreative(player)) return plant();
+  const container = player.getComponent("inventory").container;
+  for (let i = 0; i < container.size; i++) {
+    const item = container.getItem(i);
+    if (!item || item.typeId !== typeId) continue;
+    if (plant()?.successCount === 0) return;
+    if (item.amount > 1) {
+      item.amount--;
+      container.setItem(i, item);
+    } else {
+      container.setItem(i);
     }
-  } catch (e) {}
-  return false;
+    return;
+  }
 }
 
 function replantCrop(player, dimension, location, cropId, crop) {
@@ -6685,8 +6861,9 @@ function replantCrop(player, dimension, location, cropId, crop) {
       const spot = dimension.getBlock(location);
       const soil = dimension.getBlock({ x: location.x, y: location.y - 1, z: location.z });
       if (!spot || !spot.isAir || !soil || soil.typeId !== crop.soil) return;
-      if (!isCreative(player) && !takeOneItem(player, crop.seed)) return;
-      dimension.runCommand(`setblock ${location.x} ${location.y} ${location.z} ${withBlockStates(cropId, { [crop.state]: 0 })}`);
+      if (player.dimension.id !== dimension.id || !canUseEdits(player) || protectedPoint(policy(), dimension.id, location)) return;
+      const command = `setblock ${location.x} ${location.y} ${location.z} ${withBlockStates(cropId, { [crop.state]: 0 })}`;
+      plantWithSeed(player, crop.seed, () => dimension.runCommand(command));
     } catch (e) {}
   }, 10);
 }
@@ -6699,6 +6876,7 @@ function handlePowerBlockBreak(event) {
   if (!typeId) return;
   const dimension = event.block.dimension;
   const start = blockPosition(event.block.location);
+  if (!canUseEdits(player) || protectedPoint(policy(), dimension.id, start)) return;
   const tool = heldItem(player);
   const toolId = tool ? tool.typeId : "";
   if (TREE_LOGS.has(typeId)) {
@@ -6814,6 +6992,10 @@ function openCopyForm(player) {
     .slider("Height above the ground (blocks):", 1, 64, { valueStep: 1, defaultValue: 10 });
   form.show(player).then((response) => {
     if (response.canceled) return;
+    if (player.dimension.id !== c1.dimensionId) {
+      player.sendMessage("§eReturn to the dimension where you marked the corners.§r");
+      return;
+    }
     const bounds = copyBoundsFromCorners(c1, c2, Math.round(response.formValues[0]));
     const [sx, sy, sz] = boundsSize(bounds);
     if (sx > COPY_MAX_SIDE || sz > COPY_MAX_SIDE || sy > COPY_MAX_HEIGHT) {
@@ -6872,10 +7054,11 @@ function openStructurePlacementForm(player, title, choices, onPlan) {
     if (response.canceled) return;
     const values = response.formValues;
     const offset = choices ? 1 : 0;
-    const { plan, prompt, success } = onPlan(choices ? values[0] : 0, values[offset]);
+    const make = (anchor, turn) => onPlan(choices ? values[0] : 0, (values[offset] + turn) % 4, anchor);
+    const { plan, prompt, success } = make(player, 0);
     if (!validateBuildBounds(player, plan.bounds)) return;
     const build = () => executeBuildPlan(player, plan, "paste", success, "random.levelup");
-    if (values[offset + 1]) startPreview(player, plan.bounds, "minecraft:villager_happy", prompt, build);
+    if (values[offset + 1]) previewPlan(player, plan, prompt, build, (anchor, turn) => make(anchor, turn).plan);
     else build();
   }).catch((e) => console.error(`${title} error: ` + e));
 }
@@ -6886,8 +7069,8 @@ function openPasteForm(player) {
     player.sendMessage("§eCopy something first.§r");
     return;
   }
-  openStructurePlacementForm(player, "📥 Paste in Front of Me", null, (unused, rotationIndex) => ({
-    plan: createStructurePastePlan(player, "Paste", clip.structure, clip.size, rotationIndex),
+  openStructurePlacementForm(player, "📥 Paste in Front of Me", null, (unused, rotationIndex, anchor) => ({
+    plan: createStructurePastePlan(anchor, "Paste", clip.structure, clip.size, rotationIndex),
     prompt: "Paste your copy here? Anything inside the box is replaced.",
     success: "📥 Pasted! Use Undo Last Build if it is not quite right."
   }));
@@ -6898,12 +7081,198 @@ function openStatueMenu(player) {
     player.sendMessage("§eNo statues are installed yet. Make one from a 3D model or picture with tools/model_to_structure.py (see tools/README.md).§r");
     return;
   }
-  openStructurePlacementForm(player, "🗿 Place a Statue", STATUES.map((s) => `${s.name} (${s.size[0]} × ${s.size[1]} × ${s.size[2]})`), (index, rotationIndex) => {
+  openStructurePlacementForm(player, "🗿 Place a Statue", STATUES.map((s) => `${s.name} (${s.size[0]} × ${s.size[1]} × ${s.size[2]})`), (index, rotationIndex, anchor) => {
     const statue = STATUES[index] || STATUES[0];
     return {
-      plan: createStructurePastePlan(player, statue.name, statue.structure, statue.size, rotationIndex),
+      plan: createStructurePastePlan(anchor, statue.name, statue.structure, statue.size, rotationIndex),
       prompt: `Place the ${statue.name} statue here?`,
       success: `🗿 ${statue.name} placed! Use Undo Last Build to remove it.`
     };
   });
+}
+
+// Build from a fixed anchor. Regenerating the plan also rotates directional
+// states, local sub-buildings and contraption callbacks with the preview.
+function placementAnchor(player, dx, dy, dz, turn) {
+  const vectors = { NORTH:[0,-1], EAST:[1,0], SOUTH:[0,1], WEST:[-1,0] };
+  const facing = Object.keys(vectors);
+  const [x,z] = vectors[facing[(facing.indexOf(getPlayerFacing(player)) + turn) % 4]];
+  const loc = player.location;
+  return {
+    dimension: player.dimension, location: { x:loc.x+dx, y:loc.y+dy, z:loc.z+dz },
+    getViewDirection: () => ({ x, y:0, z })
+  };
+}
+
+function centredBounds(player, radius, height) {
+  const { x,y,z } = blockPosition(player.location);
+  return { x1:x-radius, x2:x+radius, y1:y-1, y2:y-1+height, z1:z-radius, z2:z+radius };
+}
+
+function previewPlan(player, plan, prompt, confirm, factory) {
+  const anchor = placementAnchor(player, 0, 0, 0, 0);
+  function display(offset) {
+    const [x,y,z,turn] = offset;
+    const b = plan.bounds;
+    const label = `Offset X ${x}, Y ${y}, Z ${z} · Turn ${turn * 90}°\n` +
+      `Box: ${b.x1}, ${b.y1}, ${b.z1} to ${b.x2}, ${b.y2}, ${b.z2}`;
+    startPreview(player, plan.bounds, "minecraft:villager_happy", prompt + "\n" + label, confirm, async current => {
+      const form = new ModalFormData().title("Adjust preview");
+      ["East (+X) / West", "Up (+Y) / Down", "South (+Z) / North"].forEach((name,i) =>
+        form.slider(name, -32, 32, { valueStep:1, defaultValue:offset[i] }));
+      form.dropdown("Clockwise from original", ["0°","90°","180°","270°"], { defaultValueIndex:turn });
+      const result = await form.show(player);
+      if (!current() || !isValidEntity(player) || player.dimension.id !== anchor.dimension.id) return;
+      if (result.canceled) return display(offset);
+      const values = result.formValues.map(Number);
+      const revised = factory(placementAnchor(anchor, ...values), values[3]);
+      if (!revised || !validateBuildBounds(player, revised.bounds)) return display(offset);
+      Object.assign(plan, revised);
+      display(values);
+    });
+  }
+  display([0,0,0,0]);
+}
+
+function createFurniturePlan(player, key) {
+  const c = createOrientedBuildContext(player, 1, 1, 0);
+  const id = FURNITURE_BLOCKS[key];
+  const block = key === "lamp" || key === "table" ? id :
+    withBlockStates(id, { "minecraft:cardinal_direction": facingName(c,0,-1) });
+  return makePlan(player, key, c, [setLocal(c,0,0,0,block)], localBounds(c,0,0,0,0,0,0));
+}
+
+async function openFurniture(player) {
+  const keys = Object.keys(FURNITURE_BLOCKS);
+  const form = new ActionFormData().title("Furniture").body("Place one piece in front of you. Adjust its position in the preview.");
+  for (const key of keys) form.button(key === "tv" ? "TV" : key[0].toUpperCase()+key.slice(1));
+  const r = await form.show(player);
+  if (r.canceled) return;
+  const key = keys[r.selection];
+  const factory = p => createFurniturePlan(p, key);
+  const plan = factory(player);
+  previewPlan(player, plan, "Replace the highlighted block with a " + key + "?",
+    () => executeBuildPlan(player, plan, "furniture", "Placed " + key + "!"), factory);
+}
+
+function blueprints(player) {
+  return readPlayerJson(player, "blueprints", []);
+}
+
+async function saveBlueprint(player, name, bounds) {
+  const list = blueprints(player);
+  name = cleanWaypointName(name);
+  if (!name || list.length >= 12 || list.some(b => b.name.toLowerCase() === name.toLowerCase()))
+    throw new Error("Choose a unique blueprint name. Maximum 12 per player.");
+  const size = boundsSize(bounds);
+  if (size[0] > COPY_MAX_SIDE || size[2] > COPY_MAX_SIDE || size[1] > COPY_MAX_HEIGHT ||
+      !validateBuildBounds(player, bounds)) throw new Error("Blueprint exceeds the copy limits.");
+  const { x1,y1,z1,x2,y2,z2 } = bounds;
+  const serial = (player.getDynamicProperty("blueprint_serial") || 0) + 1;
+  player.setDynamicProperty("blueprint_serial", serial);
+  const structure = getCopyStructureName(player) + "_bp_" + serial;
+  await runCommand(player.dimension, `structure save ${structure} ${x1} ${y1} ${z1} ${x2} ${y2} ${z2} false disk true`);
+  list.push({name, size, structure});
+  savePlayerJson(player, "blueprints", list);
+  player.sendMessage("§aSaved blueprint: " + name);
+}
+
+async function openBlueprints(player) {
+  const list = blueprints(player);
+  const form = new ActionFormData().title("Blueprints")
+    .body("Mark two corners in Copy & Paste first. Saved designs stay in this world when you leave.")
+    .button("Save marked area");
+  for (const b of list) form.button(b.name + "\n§7" + b.size.join(" × "));
+  form.button("Back");
+  const r = await form.show(player);
+  if (r.canceled) return;
+  if (r.selection === 0) {
+    const [a,b] = COPY_CORNER_KEYS.map(k => readPlayerJson(player,k,null));
+    if (!a || !b || a.dimensionId !== player.dimension.id || b.dimensionId !== a.dimensionId)
+      throw new Error("Mark both corners here in Copy & Paste first.");
+    const result = await new ModalFormData().title("New blueprint").textField("Name","My house")
+      .slider("Height above higher corner",1,64,{ valueStep:1, defaultValue:10 }).show(player);
+    if (result.canceled || player.dimension.id !== a.dimensionId) return;
+    const bounds = copyBoundsFromCorners(a,b,result.formValues[1]);
+    return startPreview(player, bounds, "minecraft:villager_happy", "Save these blocks as a blueprint?",
+      () => saveBlueprint(player, result.formValues[0], bounds).catch(e => player.sendMessage("§c" + e)));
+  }
+  const b = list[r.selection-1];
+  if (!b) return openBuilderToolsMenu(player);
+  const action = await new ActionFormData().title(b.name).button("Place").button("Delete").show(player);
+  if (action.canceled) return;
+  if (action.selection === 0) {
+    return openStructurePlacementForm(player, b.name, null, (_, rotation, anchor) => ({
+      plan:createStructurePastePlan(anchor, b.name, b.structure, b.size, rotation),
+      prompt:"Place " + b.name + " and replace the blocks inside the box?", success:"Placed " + b.name
+    }));
+  }
+  const answer = await new MessageFormData().title("Delete blueprint?").body(b.name).button1("Delete").button2("Keep").show(player);
+  if (answer.canceled || answer.selection !== 0) return;
+  await runCommand(player.dimension,"structure delete " + b.structure);
+  savePlayerJson(player,"blueprints",blueprints(player).filter(item => item.structure !== b.structure));
+  player.sendMessage("Deleted " + b.name);
+}
+
+const QUICK_TOOLS = {
+  heal:["Heal & feed", healAndFeed], rescue:["Escape to surface", escapeToSurface],
+  home:["Return to spawn", teleportToSpawn], waypoints:["Waypoints", openWaypointsMenu],
+  ores:["Ore detector", openOreDetectorMenu], powers:["Mining powers", openPowersMenu],
+  dig:["Dig", openDigHoleMenu], fill:["Fill", openFillBlocksMenu], houses:["Houses", openHouseDesignsMenu],
+  city:["Village or city", openVillageBuilderMenu], redstone:["Redstone", openContraptionMenu],
+  shapes:["Shapes", openShapeBuilderMenu], copy:["Copy & paste", openCopyPasteMenu],
+  designs:["Blueprints", openBlueprints], furniture:["Furniture", openFurniture],
+  undo:["Undo", executeUndo], redo:["Redo", executeRedo], cleanup:["Area cleanup", openAreaCleanupMenu],
+  enchant:["Enchant", openEnchantMenu], pets:["Pets", openPetsMenu], day:["Daytime", setDaytime]
+};
+
+async function openFavourites(player) {
+  const keys = Object.keys(QUICK_TOOLS);
+  const selected = readPlayerJson(player,"favourites",["heal","home","undo"]).filter(k => keys.includes(k));
+  const form = new ActionFormData().title("⭐ Favourites").body("Your shortcuts in this world");
+  for (const key of selected) form.button(QUICK_TOOLS[key][0]);
+  const r = await form.button("Edit favourites").button("Back").show(player);
+  if (r.canceled) return;
+  if (r.selection < selected.length) return QUICK_TOOLS[selected[r.selection]][1](player);
+  if (r.selection > selected.length) return openMainMenu(player);
+  const edit = new ModalFormData().title("Edit favourites");
+  for (const k of keys) edit.toggle(QUICK_TOOLS[k][0], {defaultValue:selected.includes(k)});
+  const result = await edit.show(player);
+  if (result.canceled) return;
+  savePlayerJson(player,"favourites",keys.filter((k,i) => result.formValues[i]));
+  return openFavourites(player);
+}
+
+// Convert one of the outer street segments into a lit pedestrian mall.
+// The middle lane stays clear, including at the junction with the through road.
+function drawPedestrianStreet(c, q, seed, b) {
+  const start = seed & 1 ? VILLAGE_LOT : VILLAGE_LOT * 2 + VILLAGE_ROAD;
+  const offset = seed & 2 ? VILLAGE_SIZE - VILLAGE_LOT : 0;
+  const path = seed & 4 ? "minecraft:stone_bricks" : "minecraft:polished_andesite";
+  for (let n = 0; n < VILLAGE_LOT; n++) {
+    for (let lane = 1; lane <= 3; lane++) {
+      const x = start + lane, z = offset + n;
+      const block = lane !== 2 && n % 4 === 2 ? b.light : path;
+      q.push(seed & 8 ? setLocal(c, z, 0, x, block) : setLocal(c, x, 0, z, block));
+    }
+  }
+}
+
+// Keep the road grid and orient each new tenant towards its own street.
+function cityLots(seed) {
+  let state = seed >>> 0;
+  const random = n => {
+    state = (Math.imul(1664525,state) + 1013904223) >>> 0;
+    return Math.floor(state / 4294967296 * n);
+  };
+  const occupants = [
+    { width:17, draw:drawCityPark }, { width:17, draw:drawCityHall },
+    { width:17, draw:drawMall }, { width:15, draw:drawRestaurant }
+  ];
+  for (let i=0; i<5; i++) {
+    const tower = { floors:i === 0 ? 12 : 4+random(8), use:["hotel","office","apartments"][random(3)],
+      style:random(CITY_TOWER_STYLES.length), landmark:i === 0 };
+    occupants.push({ width:15, draw:v => drawTower(v,tower) });
+  }
+  return CITY_LOTS.map(lot => ({ ...lot, ...occupants.splice(random(occupants.length),1)[0] }));
 }

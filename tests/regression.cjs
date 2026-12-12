@@ -11,7 +11,9 @@ function harness() {
   const clearedIntervals = [];
   const dimensions = new Map();
   const signal = { subscribe() {} };
+  const worldProperties = new Map();
   const world = {
+    getDynamicProperty: k => worldProperties.get(k), setDynamicProperty: (k,v) => worldProperties.set(k,v),
     afterEvents: { playerSpawn: signal, playerLeave: signal }, beforeEvents: {},
     getAllPlayers: () => [], getDimension: id => dimensions.get(id.replace('minecraft:', ''))
   };
@@ -21,7 +23,7 @@ function harness() {
     runInterval: fn => { const id = ++nextIntervalId; intervals.set(id, fn); return id; },
     clearRun(id) { clearedIntervals.push(id); intervals.delete(id); }
   };
-  const ctx = vm.createContext({ world, system, console, ItemStack: class {} });
+  const ctx = vm.createContext({ world, system, console, PlayerPermissionLevel: { Operator: 2, Visitor: 0 }, ItemStack: class {} });
   const source = fs.readFileSync(process.env.TOOLS_SOURCE || path.join(__dirname, '../Behavior_Pack/scripts/main.js'), 'utf8');
   vm.runInContext(source.replace(/^import .*;\n/gm, ''), ctx);
   const dimension = {
@@ -837,7 +839,7 @@ test('builder tools menu opens the right tool for every button', async () => {
   modalForm(ctx, titles, null);
   const expected = ['🕳️ Dig an Empty Hole', '🧱 Build / Fill Blocks', '🚜 Flatten / Level Ground', '🪜 Instant Underfoot Platform',
     '🏠 Starter Base Templates', '🏡 House Designs', '🏘️ Build a Village or City', '🔷 Shapes & Beacons', '🏊 Swimming Pool',
-    '🌊 Drain Water & Lava', '⚡ Redstone Contraptions', '🌉 Bridge & Stair Builder', null, '🧹 Area Cleanup', '📋 Copy & Paste', null, null, '✨ Helper Tools Device ✨'];
+    '🌊 Drain Water & Lava', '⚡ Redstone Contraptions', '🌉 Bridge & Stair Builder', null, '🧹 Area Cleanup', '📋 Copy & Paste', null, null, null, 'Furniture', 'Blueprints', 'World protection', '✨ Helper Tools Device ✨'];
   for (let i = 0; i < expected.length; i++) {
     titles.length = 0; player.messages.length = 0; selection = i;
     ctx.openBuilderToolsMenu(player);
@@ -1679,7 +1681,7 @@ test('builds and undo load unloaded chunks with a temporary ticking area and rem
   commands.length = 0;
   await settle(ctx.executeUndo(player), tick);
   assert.deepEqual(commands.map(c => c.split(' ').slice(0, 2).join(' ')),
-    ['tickingarea add', 'structure load', 'tickingarea remove', 'structure delete']);
+    ['tickingarea add', 'structure save', 'structure load', 'structure delete', 'tickingarea remove']);
   // A small build next to the player needs no ticking area.
   loaded = true;
   commands.length = 0;
@@ -1804,7 +1806,7 @@ test('draining stops on real failures, reports them, and preserves undo', async 
     const { ctx, player, dimension, tick } = harness();
     const commands = [];
     dimension.getBlock = () => {
-      if (unavailable) throw new Error('chunk unloaded');
+      if (unavailable && commands.at(-1)?.startsWith('fill')) throw new Error('chunk unloaded');
       return { typeId: 'minecraft:water', isAir: false };
     };
     dimension.runCommand = command => {
@@ -2666,4 +2668,313 @@ test('fruit farm prompt points to the end where its chest really is', () => {
   assert.ok(chest.x1 > (plan.bounds.x1 + plan.bounds.x2) / 2, 'chest is at the +x (left-hand) end');
   const contraption = evaluate('CONTRAPTIONS').find(c => c.key === 'fruit_farm');
   assert.match(contraption.prompt(plan), /left-hand end/);
+});
+
+test('changing dimensions while a build loads cancels it and releases the original area', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const commands = [];
+  let loaded = false;
+  dimension.getBlock = () => loaded ? {} : undefined;
+  dimension.runCommand = c => commands.push(c);
+  const build = ctx.executeBuildPlan(player, ctx.createBaseTemplatePlan(player, 'simple_house'), 'house', 'done');
+  await new Promise(resolve => setImmediate(resolve));
+  player.dimension = { id: 'minecraft:nether', runCommand: dimension.runCommand };
+  loaded = true;
+  await tick();
+  assert.equal(await build, false);
+  assert.deepEqual(commands.map(c => c.split(' ').slice(0,2).join(' ')), ['tickingarea add', 'tickingarea remove']);
+});
+
+test('unloaded chunks stop construction before overwriting an undo snapshot', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const commands = [];
+  dimension.getBlock = () => undefined;
+  dimension.runCommand = c => commands.push(c);
+  const build = ctx.executeBuildPlan(player, ctx.createBaseTemplatePlan(player, 'simple_house'), 'house', 'done');
+  for (let i = 0; i < 7; i++) await tick();
+  assert.equal(await build, false);
+  assert.equal(commands.length, 2);
+  assert.match(commands[1], /^tickingarea remove/);
+});
+
+test('zero structure saves block edits and zero loads keep undo available for retry', async () => {
+  const { ctx, player, dimension } = harness();
+  const commands = [];
+  let successCount = 0;
+  dimension.runCommand = c => { commands.push(c); return { successCount }; };
+  await ctx.executePlatform(player, previewBounds, 3, 'minecraft:stone');
+  assert.equal(commands.length, 1);
+  successCount = 1;
+  await ctx.executePlatform(player, previewBounds, 3, 'minecraft:stone');
+  dimension.runCommand = c => { commands.push(c); return { successCount: c.startsWith('structure load') ? successCount : 1 }; };
+  successCount = 0;
+  await ctx.executeUndo(player);
+  assert.match(commands.at(-2), /^structure load/);
+  successCount = 1;
+  await ctx.executeUndo(player);
+  assert.match(commands.at(-1), /^structure delete/);
+  assert.equal(commands.filter(c => c.startsWith('structure load')).length, 2);
+});
+
+test('cleanup only removes previewed entities still in range and identifiable', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  const forms = previewForms(ctx);
+  const removed = [];
+  const drop = id => ({ id, typeId: 'minecraft:item', remove: () => removed.push(id),
+    getComponent: () => ({ itemStack: { typeId: 'minecraft:stone' } }) });
+  const unreadable = { ...drop('unknown'), getComponent: () => undefined };
+  dimension.getEntities = () => [drop('old'), drop('gone'), unreadable];
+  ctx.confirmAreaCleanup(player, 20, {items:true});
+  dimension.getEntities = () => [drop('old'), drop('new'), unreadable];
+  forms[0].resolve({ selection:0 });
+  await tick();
+  assert.deepEqual(removed, ['old']);
+  ctx.confirmAreaCleanup(player, 20, {items:true});
+  player.dimension = { ...dimension, id:'minecraft:nether' };
+  forms[1].resolve({ selection:0 });
+  await tick();
+  assert.deepEqual(removed, ['old']);
+});
+
+test('spawn travel prefers the saved floor over a roof and avoids a blocked return point', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  const world = sparseWorld(dimension);
+  for (const [k,v] of Object.entries({x:0,y:64,z:0,dim:dimension.id})) player.setDynamicProperty('saved_spawn_'+k,v);
+  world.set(0,63,0,'minecraft:stone');
+  world.set(0,67,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[0].loc.y, 64);
+  world.set(0,64,0,'minecraft:stone');
+  world.set(0,65,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[1].loc.y, 68);
+});
+
+test('world spawn sentinel searches the surface and skips hazardous footing', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  player.getSpawnPoint = () => undefined;
+  ctx.world.getDefaultSpawnLocation = () => ({x:0,y:32767,z:0});
+  dimension.getTopmostBlock = () => ({location:{y:63}});
+  const world = sparseWorld(dimension);
+  world.set(0,63,0,'minecraft:magma');
+  world.set(3,63,0,'minecraft:stone');
+  await ctx.teleportToSpawn(player);
+  assert.equal(player.teleports[0].loc.x, 3.5);
+  assert.equal(player.teleports[0].loc.y, 64);
+});
+
+test('failed replant commands preserve the last seed and refused mining costs no durability', async () => {
+  const { ctx, player, dimension, tick } = harness();
+  powersPlayer(ctx, player, undefined, { power_auto_replant:true });
+  const world = sparseWorld(dimension);
+  world.set(0,63,0,'minecraft:farmland');
+  let seed = {typeId:'minecraft:wheat_seeds', amount:1};
+  const container = {size:1, getItem:()=>seed, setItem:(i,item)=>{seed=item;}};
+  player.getComponent = name => name === 'inventory' ? {container} : undefined;
+  for (const refuse of [()=>({successCount:0}), ()=>{throw Error('refused');}]) {
+    dimension.runCommand = refuse;
+    ctx.handlePowerBlockBreak(breakEvent(player, dimension, {x:0,y:64,z:0}, 'minecraft:wheat', {growth:7}));
+    await tick();
+    assert.equal(seed.amount,1);
+    assert.equal(ctx.breakBlocksWithDrops(dimension,[{x:1,y:63,z:1}]),0);
+  }
+});
+
+test('copy height form cannot start a preview in another dimension', async () => {
+  const { ctx, player, tick, intervals } = harness();
+  withPlayerProperties(player);
+  modalForm(ctx, [], [5]);
+  ctx.markCopyCorner(player, 0);
+  ctx.markCopyCorner(player, 1);
+  ctx.openCopyForm(player);
+  player.dimension = { id:'minecraft:nether' };
+  await tick();
+  assert.equal(intervals.size, 0);
+  assert.match(player.messages.at(-1), /Return to the dimension/);
+});
+
+test('five-level history restores real prior values, caps memory and clears redo after a fresh edit', async () => {
+  const {ctx,player,dimension} = harness();
+  const memory = new Map();
+  let value = 'initial';
+  dimension.runCommand = cmd => {
+    const parts = cmd.split(' ');
+    if (parts[0] === 'fill') value = parts[7];
+    if (parts[1] === 'save') memory.set(parts[2], value);
+    if (parts[1] === 'load') value = memory.get(parts[2]);
+    if (parts[1] === 'delete') memory.delete(parts[2]);
+    return {successCount:1};
+  };
+  for (let i=1;i<=6;i++) await ctx.executePlatform(player,previewBounds,3,'block'+i);
+  assert.equal(memory.size,5);
+  for (let i=5;i>=1;i--) {
+    await ctx.executeUndo(player);
+    assert.equal(value,'block'+i);
+  }
+  await ctx.executeUndo(player);
+  assert.equal(value,'block1');
+  await ctx.executeRedo(player);
+  await ctx.executeRedo(player);
+  assert.equal(value,'block3');
+  await ctx.executePlatform(player,previewBounds,3,'fresh');
+  await ctx.executeRedo(player);
+  assert.equal(value,'fresh');
+  assert.equal(memory.size,3);
+});
+
+test('protected plots cover negative coordinates at all heights and block edits, power spillover, cleanup and undo', async () => {
+  const {ctx,player,dimension} = harness();
+  withPlayerProperties(player);
+  const calls = [];
+  dimension.runCommand = c => calls.push(c);
+  await ctx.executePlatform(player,previewBounds,3,'minecraft:stone');
+  player.playerPermissionLevel = 2;
+  ctx.markCopyCorner(player,0);
+  player.location = {x:-10,y:84,z:3};
+  ctx.markCopyCorner(player,1);
+  ctx.addProtectedPlot(player,'Home');
+  calls.length = 0;
+  await ctx.executeUndo(player);
+  await ctx.executeDigHole(player,{...previewBounds,y1:-50,y2:-40},3,11,3,false);
+  assert.equal(await ctx.executeBuildPlan(player,ctx.createFurniturePlan({...player,location:{x:0,y:64,z:0}},'chair'),'chair','done'),false);
+  assert.equal(calls.length,0);
+  assert.equal(ctx.historyFor(player.id).undo.length,1);
+  assert.doesNotThrow(()=>ctx.requireEdit(player,'minecraft:nether',previewBounds));
+  ctx.breakBlocksWithDrops(dimension,[{x:-10,y:64,z:1},{x:-11,y:64,z:1}]);
+  assert.equal(calls.length,1);
+  assert.match(calls[0],/setblock -11 /);
+  dimension.getEntities = () => [{typeId:'minecraft:xp_orb',location:{x:-0.1,z:2}}];
+  assert.equal(ctx.findCleanupTargets(player,20,{xp:true}).targets.length,0);
+});
+
+test('operator restriction blocks members and visitors even through shortcuts', async () => {
+  const {ctx,player,dimension} = harness();
+  player.playerPermissionLevel = 2;
+  ctx.writePolicy(player,s=>{s.restricted=true;});
+  player.playerPermissionLevel = 1;
+  assert.throws(()=>ctx.writePolicy(player,s=>{s.restricted=false;}));
+  const calls = [];
+  dimension.runCommand = c=>calls.push(c);
+  ctx.setCreative(player);
+  await ctx.executePlatform(player,previewBounds,3,'minecraft:stone');
+  withPlayerProperties(player);
+  ctx.savePlayerJson(player,'favourites',['day']);
+  pickerForm(ctx,[0]);
+  await ctx.openFavourites(player);
+  assert.equal(calls.length+player.commands.length,0);
+  player.playerPermissionLevel = 2;
+  ctx.writePolicy(player,s=>{s.restricted=false;});
+  player.playerPermissionLevel = 0;
+  assert.equal(ctx.canUseEdits(player),false);
+});
+
+test('favourites editor saves and reopens the chosen shortcuts', async () => {
+  const {ctx,player,evaluate} = harness();
+  withPlayerProperties(player);
+  const forms = pickerForm(ctx,[3]);
+  modalForm(ctx,[],Array.from(evaluate('Object.keys(QUICK_TOOLS)'), k => k==='city' || k==='furniture'));
+  await ctx.openFavourites(player);
+  assert.deepEqual(forms[1].buttons,['Village or city','Furniture','Edit favourites','Back']);
+});
+
+test('adjustment regenerates a rotated and translated preview before confirmation', async () => {
+  const {ctx,player,tick,intervals} = harness();
+  const forms = pickerForm(ctx,[1,0]);
+  modalForm(ctx,[],[6,1,-2,1]);
+  const factory = p => ctx.createBridgePlan(p,3,10,'minecraft:glass',false,'minecraft:stone');
+  const plan = factory(player);
+  let confirmed = 0;
+  ctx.previewPlan(player,plan,'Bridge',()=>confirmed++,factory);
+  await tick();
+  assert.equal(confirmed,0);
+  assert.equal(plan.bounds.x1,-4);
+  assert.equal(plan.bounds.x2,5);
+  assert.equal(plan.bounds.y1,64);
+  assert.equal(plan.bounds.z1,-3);
+  await tick();
+  assert.equal(forms.length,2);
+  assert.equal(confirmed,1);
+  assert.equal(intervals.size,0);
+});
+
+test('all seven furniture pieces use only supported states in every direction', () => {
+  const {ctx,player,evaluate} = harness();
+  for (const key of evaluate('Object.keys(FURNITURE_BLOCKS)')) for (const dir of FACINGS) {
+    player.getViewDirection = () => dir;
+    const plan = ctx.createFurniturePlan(player,key);
+    assertCommandsInside(ctx,plan,32768);
+    const block = ctx.parseBlockCommand(plan.commands[0]);
+    assert.equal(block.blockId,'tools:'+key);
+    assert.equal(block.x1,dir.x);
+    assert.equal(block.z1,dir.z);
+    const direction = dir.x ? (dir.x>0?'west':'east') : (dir.z>0?'north':'south');
+    if (key==='lamp'||key==='table') assert.ok(!plan.commands[0].includes('cardinal_direction'));
+    else assert.ok(plan.commands[0].includes('"minecraft:cardinal_direction"="'+direction+'"'));
+  }
+});
+
+test('blueprints use independent disk structures and survive clipboard replacement and deletion of a sibling', async () => {
+  const {ctx,player,dimension} = harness();
+  withPlayerProperties(player);
+  const commands = [];
+  dimension.runCommand = c=>commands.push(c);
+  await ctx.saveBlueprint(player,'A',previewBounds);
+  await ctx.saveBlueprint(player,'B',previewBounds);
+  await ctx.copyArea(player,previewBounds);
+  const [a,b] = ctx.blueprints(player);
+  assert.notEqual(a.structure,b.structure);
+  assert.ok(commands.every(c=>c.endsWith('false disk true')));
+  await assert.rejects(ctx.saveBlueprint(player,'a',previewBounds));
+  pickerForm(ctx,[1,1]);
+  const forms = previewForms(ctx);
+  const deleting = ctx.openBlueprints(player);
+  await new Promise(resolve=>setImmediate(resolve));
+  forms[0].resolve({selection:0});
+  await deleting;
+  assert.equal(commands.at(-1),'structure delete '+a.structure);
+  assert.equal(ctx.blueprints(player)[0].name,'B');
+  pickerForm(ctx,[1,0]);
+  modalForm(ctx,[],[1,false]);
+  await ctx.openBlueprints(player);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(commands.some(c=>c.includes(b.structure) && c.endsWith('90_degrees')));
+});
+
+test('large builds report progress and wand cancellation retains an undoable partial build', async () => {
+  const {ctx,player,dimension,tick} = harness();
+  const commands = [], progress = [];
+  player.onScreenDisplay = {setActionBar:s=>progress.push(s)};
+  dimension.runCommand = c=>commands.push(c);
+  const pending = previewForms(ctx);
+  const plan = {name:'Test', dimensionId:dimension.id,bounds:previewBounds,batchSize:1,
+    commands:Array.from({length:9},(_,i)=>'setblock '+i%3+' 64 '+(1+Math.floor(i/3))+' minecraft:stone')};
+  const building = ctx.executeBuildPlan(player,plan,'test','all done');
+  await tick();
+  ctx.handleDeviceUse({source:player,itemStack:{typeId:'tools:helper_device'}});
+  await tick();
+  pending[0].resolve({selection:0});
+  assert.equal(await settle(building,tick),false);
+  assert.ok(progress.length>=2 && progress.length<9);
+  assert.ok(player.messages.some(s=>s.includes('cancelled')));
+  assert.ok(!player.messages.some(s=>s.includes('all done')));
+  await ctx.executeUndo(player);
+  assert.ok(commands.some(c=>c.startsWith('structure load')));
+});
+
+test('random city regenerates predictably and fits its snapshot for all facings', async () => {
+  for (const [i,dir] of FACINGS.entries()) {
+    const {ctx,player,dimension,tick,evaluate} = harness();
+    player.getViewDirection = () => dir;
+    const make = seed => ctx.createVillagePlan(player,0,true,'generated',true,seed);
+    const plan = make(42+i);
+    assert.deepEqual(plan.commands,make(42+i).commands);
+    assert.notDeepEqual(plan.commands,make(99+i).commands);
+    assertCommandsInside(ctx,plan,evaluate('FILL_COMMAND_LIMIT'));
+    const {blocks} = blockWorld(dimension);
+    assert.equal(await settle(ctx.executeBuildPlan(player,plan,'city','done'),tick),true);
+    const placed = new Set(blocks.values());
+    for (const id of ['minecraft:beacon','minecraft:soul_sand','tools:chair','minecraft:poppy']) assert.ok(placed.has(id),id);
+  }
 });
