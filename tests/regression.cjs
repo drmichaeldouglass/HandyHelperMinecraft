@@ -2978,3 +2978,170 @@ test('random city regenerates predictably and fits its snapshot for all facings'
     for (const id of ['minecraft:beacon','minecraft:soul_sand','tools:chair','minecraft:poppy']) assert.ok(placed.has(id),id);
   }
 });
+
+// Draws one lot on its own and returns what ends up in each local position.
+function drawLotLocally(ctx, evaluate, player, draw) {
+  const c = ctx.createOrientedBuildContext(player, 17, 17, -1);
+  ctx.__lotContext = c;
+  const v = evaluate('new VillageBuilder(__lotContext, VILLAGE_PALETTES[0], VILLAGE_SHARED_BLOCKS, { furniture: true })');
+  draw(v);
+  const blocks = new Map();
+  for (const command of v.q) {
+    const p = ctx.parseBlockCommand(command);
+    for (let x = p.x1; x <= p.x2; x++) for (let y = p.y1; y <= p.y2; y++) for (let z = p.z1; z <= p.z2; z++) {
+      const boundary = x === p.x1 || x === p.x2 || y === p.y1 || y === p.y2 || z === p.z1 || z === p.z2;
+      const key = `${x},${y},${z}`;
+      if (p.mode === 'keep' && blocks.has(key) && blocks.get(key) !== 'minecraft:air') continue;
+      if (p.mode === 'outline' && !boundary) continue;
+      blocks.set(key, p.mode === 'hollow' && !boundary ? 'minecraft:air' : p.blockId);
+    }
+  }
+  return (x, y, z) => blocks.get(Object.values(ctx.localPoint(c, x, y, z)).join(',')) || 'minecraft:air';
+}
+
+// A player on (x, y, z) can step forward (dz) onto the next block up or level.
+function assertStep(at, x, y, z, dz, label) {
+  for (const rise of [0, 1]) {
+    const floor = at(x, y + rise, z + dz);
+    if (floor === 'minecraft:air') continue;
+    if (at(x, y + rise + 1, z + dz) === 'minecraft:air' && at(x, y + rise + 2, z + dz) === 'minecraft:air') return;
+  }
+  assert.fail(`${label}: no way forward from ${x},${y},${z}`);
+}
+
+test('apartment and city hall staircases lead onto every upper floor', () => {
+  for (const facing of FACINGS) {
+    const { ctx, player, evaluate } = harness();
+    player.getViewDirection = () => facing;
+    const apartment = drawLotLocally(ctx, evaluate, player, v => ctx.drawApartmentBlock(v));
+    // Ground floor up the first flight (towards the back) to the first floor at z=9.
+    assertStep(apartment, 10, 0, 4, 1, 'apartment ground floor');
+    for (let step = 0; step < 4; step++) assertStep(apartment, 10, 1 + step, 5 + step, 1, `apartment flight 1 step ${step}`);
+    assert.notEqual(apartment(10, 5, 9), 'minecraft:air');
+    // First floor from the back wall up the second flight to the second floor at z=9.
+    assertStep(apartment, 10, 5, 14, -1, 'apartment first floor');
+    for (let step = 0; step < 4; step++) assertStep(apartment, 10, 6 + step, 13 - step, -1, `apartment flight 2 step ${step}`);
+    assert.notEqual(apartment(10, 10, 9), 'minecraft:air');
+    const hall = drawLotLocally(ctx, evaluate, player, v => ctx.drawCityHall(v));
+    assertStep(hall, 13, 0, 5, 1, 'city hall ground floor');
+    for (let step = 0; step < 3; step++) assertStep(hall, 13, 1 + step, 6 + step, 1, `city hall step ${step}`);
+    assert.notEqual(hall(13, 4, 9), 'minecraft:air', 'city hall landing');
+  }
+});
+
+test('surface landings stand in grass, flowers and snow instead of dropping into caves', () => {
+  const { ctx, dimension } = harness();
+  const world = sparseWorld(dimension);
+  for (let y = 50; y <= 63; y++) world.set(0, y, 0, 'minecraft:dirt');
+  world.set(0, 64, 0, 'minecraft:short_grass');
+  for (const y of [55, 56]) world.blocks.delete(`0,${y},0`); // a cave below
+  dimension.getTopmostBlock = () => ({ location: { y: 64 } });
+  const spot = ctx.findArrivalSpot(dimension, 0, 0, null);
+  assert.equal(spot.y, 64, 'stands in the grass on top of the dirt');
+  world.set(0, 64, 0, 'minecraft:snow_layer');
+  assert.equal(ctx.findArrivalSpot(dimension, 0, 0, null).y, 64);
+  world.set(0, 64, 0, 'minecraft:sweet_berry_bush');
+  assert.notEqual(ctx.findArrivalSpot(dimension, 0, 0, null)?.y, 64, 'never inside a berry bush');
+});
+
+test('light up places torches on solid ground, replacing short plants, never on top of them', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  const world = sparseWorld(dimension);
+  for (let x = -12; x <= 12; x += 6) for (let z = -12; z <= 12; z += 6) {
+    world.set(x, 63, z, 'minecraft:dirt');
+    world.set(x, 64, z, 'minecraft:short_grass');
+  }
+  await ctx.lightUpArea(player);
+  const torches = world.commands.filter(c => c.endsWith('minecraft:torch'));
+  assert.equal(torches.length, 25);
+  assert.ok(torches.every(c => / 64 -?\d+ minecraft:torch$/.test(c)), torches.join('\n'));
+});
+
+test('a blueprint whose structure is already gone can still be deleted', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  dimension.runCommand = () => ({ successCount: 1 });
+  await ctx.saveBlueprint(player, 'A', previewBounds);
+  dimension.runCommand = c => ({ successCount: c.startsWith('structure delete') ? 0 : 1 });
+  pickerForm(ctx, [1, 1]);
+  const forms = previewForms(ctx);
+  const deleting = ctx.openBlueprints(player);
+  await new Promise(resolve => setImmediate(resolve));
+  forms[0].resolve({ selection: 0 });
+  await deleting;
+  assert.equal(ctx.blueprints(player).length, 0);
+});
+
+test('a ticking area left over from a reload is replaced instead of blocking the build', async () => {
+  const { ctx, dimension } = harness();
+  const commands = [];
+  let leftover = true;
+  dimension.runCommand = c => {
+    commands.push(c);
+    if (c.startsWith('tickingarea add') && leftover) throw new Error('name already used');
+    if (c.startsWith('tickingarea remove')) leftover = false;
+    return { successCount: 1 };
+  };
+  await ctx.addTickingArea(dimension, '0 0 0 1 1 1', 'ht_build_x');
+  assert.deepEqual(commands.map(c => c.split(' ').slice(0, 2).join(' ')), ['tickingarea add', 'tickingarea remove', 'tickingarea add']);
+});
+
+test('vein miner drops what a Silk Touch or Fortune pickaxe would drop', () => {
+  const { ctx, player, dimension } = harness();
+  powersPlayer(ctx, player, 'minecraft:diamond_pickaxe', { power_vein_miner: true });
+  const tool = { typeId: 'minecraft:diamond_pickaxe', getComponent: n => n === 'enchantable' ? { hasEnchantment: id => id === 'silk_touch' } : undefined };
+  player.getComponent = name => name === 'equippable' ? { getEquipment: () => tool, setEquipment() {} } : undefined;
+  const world = sparseWorld(dimension);
+  world.set(1, 10, 0, 'minecraft:diamond_ore');
+  const spawned = [];
+  dimension.spawnItem = (stack, at) => spawned.push({ stack, at });
+  const runCommand = dimension.runCommand;
+  dimension.runCommand = c => {
+    const m = c.match(/^setblock (-?\d+) (-?\d+) (-?\d+) minecraft:air$/);
+    if (m) world.blocks.delete(`${m[1]},${m[2]},${m[3]}`);
+    return runCommand(c);
+  };
+  const looted = [];
+  ctx.world.getLootTableManager = () => ({ generateLootFromBlock: (block, t) => { looted.push([block.typeId, t]); return [{ typeId: block.typeId }]; } });
+  ctx.handlePowerBlockBreak(breakEvent(player, dimension, { x: 0, y: 10, z: 0 }, 'minecraft:diamond_ore'));
+  assert.deepEqual(looted.map(l => l[0]), ['minecraft:diamond_ore']);
+  assert.equal(looted[0][1], tool);
+  assert.equal(spawned[0].stack.typeId, 'minecraft:diamond_ore');
+  assert.ok(!world.blocks.has('1,10,0'));
+  assert.ok(!world.commands.some(c => c.endsWith('destroy')));
+});
+
+test('restricted mode also blocks item kits, effects, pets, teleports and copies for members', async () => {
+  const { ctx, player, dimension } = harness();
+  player.playerPermissionLevel = 2;
+  withPlayerProperties(player);
+  ctx.writePolicy(player, s => { s.restricted = true; });
+  player.playerPermissionLevel = 1;
+  const calls = [];
+  dimension.runCommand = c => { calls.push(c); return { successCount: 1 }; };
+  dimension.spawnEntity = () => { calls.push('spawn'); return {}; };
+  player.getComponent = () => { calls.push('component'); return undefined; };
+  ctx.giveElytraKit(player);
+  ctx.giveExperienceLevels(player, 30);
+  ctx.giveArmourSet(player, 0, true, true);
+  ctx.giveToolKit(player, 0, true);
+  ctx.giveTrimKit(player, 0, 0, 4);
+  ctx.spawnPet(player, 'wolf', undefined, 'Woof');
+  ctx.spawnHorseWithSaddle(player);
+  ctx.spawnAxolotl(player);
+  ctx.handleTeleportScriptEvent(player, '100 200');
+  await ctx.copyArea(player, previewBounds);
+  await assert.rejects(ctx.saveBlueprint(player, 'A', previewBounds));
+  assert.deepEqual(calls.concat(player.commands, player.teleports), []);
+});
+
+test('undoing a doorbell forgets it, so a button placed there later stays silent', () => {
+  const { ctx, dimension } = harness();
+  const world = sparseWorld(dimension);
+  ctx.addDoorbell(dimension.id, { x: 1, y: 65, z: 1 }, 0);
+  ctx.addDoorbell(dimension.id, { x: 9, y: 65, z: 9 }, 0);
+  world.set(9, 65, 9, 'minecraft:stone_button');
+  ctx.pruneDoorbells(dimension, { x1: 0, y1: 64, z1: 0, x2: 10, y2: 66, z2: 10 });
+  assert.deepEqual([...ctx.loadDoorbells().map(d => d.x)], [9]);
+});

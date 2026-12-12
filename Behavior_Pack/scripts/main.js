@@ -597,7 +597,7 @@ function escapeToSurface(player) {
         if (isLandingFloor(block)) {
           const above1 = dim.getBlock({ x: px, y: y + 1, z: pz });
           const above2 = dim.getBlock({ x: px, y: y + 2, z: pz });
-          if (above1 && above1.isAir && above2 && above2.isAir) {
+          if (isPassable(above1) && isPassable(above2)) {
             targetY = y + 1;
             break;
           }
@@ -636,7 +636,7 @@ function findSafeSpotAbove(player, maxLift = 8) {
       const feet = dim.getBlock({ x: x, y: y, z: z });
       const head = dim.getBlock({ x: x, y: y + 1, z: z });
       const floor = dim.getBlock({ x: x, y: y - 1, z: z });
-      if (feet && feet.isAir && head && head.isAir && isLandingFloor(floor, false)) {
+      if (isPassable(feet) && isPassable(head) && isLandingFloor(floor, false)) {
         return { x: x + 0.5, y: y, z: z + 0.5 };
       }
     } catch (e) {
@@ -689,12 +689,14 @@ function openSuperpowersMenu(player) {
     if (response.canceled) return;
     switch (response.selection) {
       case 0:
+        if (!editAllowed(player)) return;
         runCommand(player, "effect @s night_vision 900 0 true").then(() => {
           player.sendMessage("§b👀 Night Vision activated for 15 minutes! Dark places are fully lit!§r");
           player.playSound("random.orb", { volume: 0.9, pitch: 1.5 });
         }).catch((err) => player.sendMessage(`§cCould not apply Night Vision: ${err}§r`));
         break;
       case 1:
+        if (!editAllowed(player)) return;
         runCommand(player, "effect @s speed 300 1 true").then(() => {
           return runCommand(player, "effect @s jump_boost 300 1 true");
         }).then(() => {
@@ -716,6 +718,7 @@ function openSuperpowersMenu(player) {
 }
 
 function giveElytraKit(player) {
+  if (!editAllowed(player)) return;
   try {
     const inv = player.getComponent("inventory");
     const container = inv && inv.container;
@@ -1110,6 +1113,7 @@ async function restoreHistory(player, redo = false) {
     if (!isAreaLoaded(dimension, bounds)) throw new Error("Move closer to the build and retry.");
     inverse = await saveSnapshot(player, dimension, bounds, type);
     await runCommand(dimension, `structure load ${structureName} ${bounds.x1} ${bounds.y1} ${bounds.z1}`);
+    pruneDoorbells(dimension, bounds);
     source.pop();
     target.push(inverse);
     inverse = null;
@@ -1613,7 +1617,7 @@ async function loadBuildArea(dimension, bounds, areaName) {
   const chunks = (Math.floor(bounds.x2 / 16) - Math.floor(bounds.x1 / 16) + 1) * (Math.floor(bounds.z2 / 16) - Math.floor(bounds.z1 / 16) + 1);
   if (chunks > BUILD_AREA_MAX_CHUNKS) return false;
   try {
-    await runCommand(dimension, `tickingarea add ${bounds.x1} ${bounds.y1} ${bounds.z1} ${bounds.x2} ${bounds.y2} ${bounds.z2} ${areaName} true`);
+    await addTickingArea(dimension, `${bounds.x1} ${bounds.y1} ${bounds.z1} ${bounds.x2} ${bounds.y2} ${bounds.z2}`, areaName);
   } catch (e) {
     // The world may already have its ten ticking areas; the build still checks every command.
     return false;
@@ -1622,6 +1626,21 @@ async function loadBuildArea(dimension, bounds, areaName) {
     await new Promise((resolve) => system.runTimeout(resolve, BUILD_AREA_LOAD_TICKS));
   }
   return true;
+}
+
+/**
+ * Adds a named ticking area. A script reload in the middle of a build or trip
+ * can leave an area with the same name behind, which makes the add fail, so
+ * the leftover is removed and the add tried once more.
+ */
+async function addTickingArea(dimension, area, areaName) {
+  const command = `tickingarea add ${area} ${areaName} true`;
+  try {
+    return await runCommand(dimension, command);
+  } catch (e) {
+    await removeTickingArea(dimension, areaName);
+    return runCommand(dimension, command);
+  }
 }
 
 function removeTickingArea(dimension, areaName) {
@@ -2483,15 +2502,21 @@ function drawApartmentBlock(v) {
     }
   }
   v.door(6, 1, 3, 0, 1);
+  // The flights switch back: the first climbs towards the back wall and
+  // leaves you on the first floor at z=9; the second starts by the back wall
+  // and climbs forwards, so its bottom step never blocks the first one's exit.
   for (let flight = 0; flight < 2; flight++) {
-    const z0 = 5 + flight * 4;
+    const dz = flight === 0 ? 1 : -1;
+    const zStart = flight === 0 ? 5 : 13;
     const y0 = 1 + flight * 5;
     for (let step = 0; step < 4; step++) {
-      v.fill(10, y0 + step, z0 + step, 11, y0 + step, z0 + step, p.plank);
-      v.fill(10, y0 + step + 1, z0 + step, 11, y0 + step + 2, z0 + step, b.air);
+      const z = zStart + dz * step;
+      v.fill(10, y0 + step, z, 11, y0 + step, z, p.plank);
+      v.fill(10, y0 + step + 1, z, 11, y0 + step + 2, z, b.air);
     }
-    v.fill(10, y0 + 4, z0, 11, y0 + 4, z0 + 3, b.air);
-    v.fill(9, y0 + 5, z0, 9, y0 + 5, z0 + 3, p.fence);
+    const zLow = Math.min(zStart, zStart + dz * 3);
+    v.fill(10, y0 + 4, zLow, 11, y0 + 4, zLow + 3, b.air);
+    v.fill(9, y0 + 5, zLow, 9, y0 + 5, zLow + 3, p.fence);
   }
   v.flatRoof(0, 3, 12, 15, 15);
   v.fill(0, 16, 3, 12, 16, 3, p.slab);
@@ -2938,8 +2963,8 @@ function drawCityHall(v) {
     v.fill(13, 1 + step, 6 + step, 14, 1 + step, 6 + step, p.plank);
     v.fill(13, 2 + step, 6 + step, 14, 3 + step, 6 + step, b.air);
   }
-  v.fill(13, 4, 6, 14, 4, 9, b.air);
-  v.fill(12, 5, 6, 12, 5, 9, p.fence);
+  v.fill(13, 4, 6, 14, 4, 8, b.air);
+  v.fill(12, 5, 6, 12, 5, 8, p.fence);
   for (const y of [2, 6]) {
     v.fill(2, y, 4, 4, y + 1, 4, b.glass);
     v.fill(12, y, 4, 14, y + 1, 4, b.glass);
@@ -4684,6 +4709,23 @@ function addDoorbell(dimensionId, location, songIndex) {
   try { world.setDynamicProperty(DOORBELLS_KEY, JSON.stringify(list)); } catch (e) {}
 }
 
+/** Forgets doorbells inside `bounds` whose button is gone, for example after an undo. */
+function pruneDoorbells(dimension, bounds) {
+  const list = loadDoorbells();
+  const kept = list.filter((d) => {
+    if (d.dimensionId !== dimension.id || d.x < bounds.x1 || d.x > bounds.x2 ||
+        d.y < bounds.y1 || d.y > bounds.y2 || d.z < bounds.z1 || d.z > bounds.z2) return true;
+    try {
+      const block = dimension.getBlock({ x: d.x, y: d.y, z: d.z });
+      return !block || /_button$/.test(block.typeId);
+    } catch (e) {
+      return true;
+    }
+  });
+  if (kept.length === list.length) return;
+  try { world.setDynamicProperty(DOORBELLS_KEY, JSON.stringify(kept)); } catch (e) {}
+}
+
 /** Note blocks play F♯3 at pitch 1; each semitone multiplies the pitch by 2^(1/12). */
 function notePitch(midiNote) {
   return Math.pow(2, (midiNote - 66) / 12);
@@ -5216,7 +5258,8 @@ async function lightUpArea(player) {
           try {
             const block = dim.getBlock({ x: tx, y: ty, z: tz });
             const below = dim.getBlock({ x: tx, y: ty - 1, z: tz });
-            if (block && block.isAir && below && !below.isAir && !LIQUID_BLOCKS.has(below.typeId)) {
+            if (isPassable(block) && below && !below.isAir && !LIQUID_BLOCKS.has(below.typeId) &&
+                !isSoftCover(below) && below.isSolid !== false) {
               await runCommand(dim, `setblock ${tx} ${ty} ${tz} minecraft:torch`);
               torchCount++;
               break;
@@ -5355,6 +5398,7 @@ function openTeleportPlayerMenu(player) {
       return;
     }
     const targetPlayer = otherPlayers[response.selection];
+    if (!editAllowed(player)) return;
     if (isValidEntity(targetPlayer)) {
       player.teleport(targetPlayer.location, { dimension: targetPlayer.dimension });
       player.sendMessage(`§b🚀 Teleported to ${targetPlayer.name}!§r`);
@@ -5393,8 +5437,21 @@ const UNSAFE_FLOORS = new Set([
   "minecraft:powder_snow", "minecraft:sweet_berry_bush", "minecraft:wither_rose"
 ]);
 
+// Plants, snow layers and carpets a player can stand in. Landing searches
+// treat them like air so a flower or snow layer on the surface does not send
+// the search down into a cave.
+const SOFT_COVER_PATTERN = /^minecraft:(short_grass|tall_grass|short_dry_grass|tall_dry_grass|fern|large_fern|deadbush|bush|firefly_bush|dandelion|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|lily_of_the_valley|torchflower|sunflower|lilac|rose_bush|peony|pink_petals|wildflowers|leaf_litter|(open|closed)_eyeblossom|cactus_flower|snow_layer|[a-z_]*carpet|[a-z_]*sapling|(brown|red)_mushroom|vine|glow_lichen)$/;
+
+function isSoftCover(block) {
+  return Boolean(block) && !block.isAir && !UNSAFE_FLOORS.has(block.typeId) && SOFT_COVER_PATTERN.test(block.typeId);
+}
+
+function isPassable(block) {
+  return Boolean(block) && (block.isAir || isSoftCover(block));
+}
+
 function isLandingFloor(block, allowWater = true) {
-  if (!block || block.isAir || UNSAFE_FLOORS.has(block.typeId)) return false;
+  if (!block || block.isAir || UNSAFE_FLOORS.has(block.typeId) || isSoftCover(block)) return false;
   if (LIQUID_BLOCKS.has(block.typeId)) return allowWater;
   return block.isSolid !== false;
 }
@@ -5532,7 +5589,7 @@ async function showNearestBiome(player, option) {
     .button("✅ Done\n§7Keep the coordinates for later")
     .show(player).then((response) => {
       if (response.canceled) return;
-      if (response.selection === 0) return teleportToCoordinates(player, biomeDestination(option, result));
+      if (response.selection === 0) return editAllowed(player) && teleportToCoordinates(player, biomeDestination(option, result));
       if (response.selection === 1) openBiomeFinderMenu(player);
     }).catch((e) => console.error("Biome result error: " + e));
 }
@@ -5635,11 +5692,13 @@ function openTeleportToCoordinatesForm(player) {
       system.runTimeout(() => openTeleportToCoordinatesForm(player), 10);
       return;
     }
+    if (!editAllowed(player)) return;
     teleportToCoordinates(player, coordinates);
   }).catch((e) => console.error("Teleport to coordinates form error: " + e));
 }
 
 function handleTeleportScriptEvent(player, message) {
+  if (!editAllowed(player)) return;
   const coordinates = parseTeleportCoordinates(message);
   if (!coordinates) {
     player.sendMessage("§cUse §f/scriptevent tools:goto <X> <Z>§c or §f<X> <Y> <Z>§c, for example §f/scriptevent tools:goto 1256 -648§r");
@@ -5684,7 +5743,7 @@ async function teleportToCoordinates(player, coordinates, targetDimension) {
     let spot = findArrivalSpot(dimension, x, z, requestedY);
     if (!spot) {
       const areaY = requestedY ?? Math.floor((range.min + range.max) / 2);
-      await runCommand(dimension, `tickingarea add circle ${x} ${areaY} ${z} ${TRAVEL_AREA_RADIUS} ${areaName} true`);
+      await addTickingArea(dimension, `circle ${x} ${areaY} ${z} ${TRAVEL_AREA_RADIUS}`, areaName);
       areaCreated = true;
       for (let attempt = 0; attempt < 5 && !spot; attempt++) {
         await new Promise((resolve) => system.runTimeout(resolve, TRAVEL_LOAD_TICKS));
@@ -5769,7 +5828,7 @@ function findStandableColumn(dimension, x, z, requestedY) {
       const feet = dimension.getBlock({ x: x, y: y, z: z });
       const head = dimension.getBlock({ x: x, y: y + 1, z: z });
       if (!floor || !feet || !head) return null;
-      if (!feet.isAir || !head.isAir) continue;
+      if (!isPassable(feet) || !isPassable(head)) continue;
       // Water is fine to land on - the player just swims. Lava is not.
       if (!isLandingFloor(floor)) continue;
       return { x: x, y: y, z: z };
@@ -6050,6 +6109,7 @@ function openEnchantItemPicker(player) {
 }
 
 function openEnchantItemMenu(player, choice) {
+  if (!editAllowed(player)) return;
   const options = ENCHANTMENT_OPTIONS.filter((option) => canEnchant(choice.item, option.id));
   if (!options.length) {
     player.sendMessage(`§eYour ${itemDisplayName(choice.item)} cannot take any more enchantments.§r`);
@@ -6091,6 +6151,7 @@ function openEnchantItemMenu(player, choice) {
 }
 
 function giveArmourSet(player, materialIndex, enchant, equip) {
+  if (!editAllowed(player)) return;
   const material = ARMOUR_MATERIALS[materialIndex] || ARMOUR_MATERIALS[0];
   let enchantments = 0;
   const outcomes = { equipped: 0, given: 0, dropped: 0 };
@@ -6122,6 +6183,7 @@ function openArmourSetMenu(player) {
 }
 
 function giveToolKit(player, materialIndex, enchant) {
+  if (!editAllowed(player)) return;
   const material = TOOL_MATERIALS[materialIndex] || TOOL_MATERIALS[0];
   let enchantments = 0, dropped = 0;
   for (const tool of TOOL_KIT) {
@@ -6151,6 +6213,7 @@ function openToolKitMenu(player) {
  * so this hands over everything needed to do it at a smithing table.
  */
 function giveTrimKit(player, patternIndex, materialIndex, pieces) {
+  if (!editAllowed(player)) return;
   const pattern = TRIM_PATTERNS[patternIndex] || TRIM_PATTERNS[0];
   const material = TRIM_MATERIALS[materialIndex] || TRIM_MATERIALS[0];
   pieces = clampNumber(Math.round(pieces), 1, 8);
@@ -6178,6 +6241,7 @@ function openTrimKitMenu(player) {
 }
 
 function giveExperienceLevels(player, levels = 30) {
+  if (!editAllowed(player)) return;
   runCommand(player, `xp ${levels}L @s`).then(() => {
     player.sendMessage(`§a⭐ You gained ${levels} experience levels! Spend them at an enchanting table or anvil.§r`);
     player.playSound("random.levelup", { volume: 0.9, pitch: 1.6 });
@@ -6225,6 +6289,7 @@ function openPetsMenu(player) {
 }
 
 function spawnPet(player, mobType, spawnEvent, message) {
+  if (!editAllowed(player)) return;
   try {
     const entity = player.dimension.spawnEntity(`minecraft:${mobType}`, getCompanionSpawnLocation(player));
     let tamed = false;
@@ -6243,6 +6308,7 @@ function spawnPet(player, mobType, spawnEvent, message) {
 }
 
 function spawnHorseWithSaddle(player) {
+  if (!editAllowed(player)) return;
   try {
     const horse = player.dimension.spawnEntity("minecraft:horse", getCompanionSpawnLocation(player));
     const tameMount = horse.getComponent("minecraft:tamemount");
@@ -6263,6 +6329,7 @@ function spawnHorseWithSaddle(player) {
 }
 
 function spawnAxolotl(player) {
+  if (!editAllowed(player)) return;
   try {
     player.dimension.spawnEntity("minecraft:axolotl", getCompanionSpawnLocation(player));
     player.sendMessage("§a🦎 Cute Axolotl summoned! You can pick it up with a water bucket!§r");
@@ -6799,12 +6866,50 @@ function touchesNaturalCrown(dimension, positions) {
   return false;
 }
 
-function breakBlocksWithDrops(dimension, positions) {
+function toolHasEnchantment(tool, ids) {
+  try {
+    const enchantable = tool && tool.getComponent("enchantable");
+    return Boolean(enchantable) && ids.some((id) => enchantable.hasEnchantment(id));
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Breaks one block the way `tool` would mine it and reports whether it broke.
+ * Returns null when the loot API is unavailable, so the caller falls back to
+ * `setblock … destroy`.
+ */
+function breakBlockWithTool(dimension, p, tool) {
+  let manager;
+  try { manager = world.getLootTableManager(); } catch (e) { return null; }
+  if (!manager || typeof manager.generateLootFromBlock !== "function") return null;
+  const block = dimension.getBlock(p);
+  if (!block) return null;
+  const loot = manager.generateLootFromBlock(block, tool) || [];
+  const result = dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air`);
+  if (result?.successCount === 0) return false;
+  const centre = { x: p.x + 0.5, y: p.y + 0.5, z: p.z + 0.5 };
+  for (const stack of loot) dimension.spawnItem(stack, centre);
+  return true;
+}
+
+/**
+ * Breaks every position, dropping its loot. With a Silk Touch or Fortune tool
+ * the drops follow that tool's enchantments, like the block the player mined.
+ */
+function breakBlocksWithDrops(dimension, positions, tool) {
   let broken = 0;
   const settings = policy();
+  const useTool = toolHasEnchantment(tool, ["silk_touch", "fortune"]);
   for (const p of positions) {
     if (protectedPoint(settings, dimension.id, p)) continue;
     try {
+      const handled = useTool ? breakBlockWithTool(dimension, p, tool) : null;
+      if (handled !== null) {
+        if (handled) broken++;
+        continue;
+      }
       const result = dimension.runCommand(`setblock ${p.x} ${p.y} ${p.z} minecraft:air destroy`);
       if (result?.successCount !== 0) broken++;
     } catch (e) {}
@@ -6827,9 +6932,9 @@ function fellTree(player, dimension, start, logType) {
   return broken;
 }
 
-function mineVein(player, dimension, start, family) {
+function mineVein(player, dimension, start, family, tool) {
   const ores = findConnectedBlocks(dimension, start, (b) => oreFamily(b.typeId) === family, VEIN_MINER_LIMIT);
-  const broken = breakBlocksWithDrops(dimension, ores);
+  const broken = breakBlocksWithDrops(dimension, ores, tool);
   wearHeldTool(player, broken);
   return broken;
 }
@@ -6885,7 +6990,7 @@ function handlePowerBlockBreak(event) {
   }
   const family = oreFamily(typeId);
   if (family) {
-    if (powerEnabled(player, "power_vein_miner") && /_pickaxe$/.test(toolId)) mineVein(player, dimension, start, family);
+    if (powerEnabled(player, "power_vein_miner") && /_pickaxe$/.test(toolId)) mineVein(player, dimension, start, family, tool);
     return;
   }
   const crop = REPLANT_CROPS[typeId];
@@ -7008,6 +7113,7 @@ function openCopyForm(player) {
 }
 
 function copyArea(player, bounds) {
+  if (!editAllowed(player)) return;
   const name = getCopyStructureName(player);
   const { x1, y1, z1, x2, y2, z2 } = bounds;
   return runCommand(player.dimension, `structure save ${name} ${x1} ${y1} ${z1} ${x2} ${y2} ${z2} false disk true`).then(() => {
@@ -7160,6 +7266,7 @@ function blueprints(player) {
 }
 
 async function saveBlueprint(player, name, bounds) {
+  if (!canUseEdits(player)) throw new Error("You do not have access to this tool in this world.");
   const list = blueprints(player);
   name = cleanWaypointName(name);
   if (!name || list.length >= 12 || list.some(b => b.name.toLowerCase() === name.toLowerCase()))
@@ -7209,7 +7316,8 @@ async function openBlueprints(player) {
   }
   const answer = await new MessageFormData().title("Delete blueprint?").body(b.name).button1("Delete").button2("Keep").show(player);
   if (answer.canceled || answer.selection !== 0) return;
-  await runCommand(player.dimension,"structure delete " + b.structure);
+  // A structure lost with the world copy or /structure delete must not keep the entry forever.
+  await runCommand(player.dimension,"structure delete " + b.structure).catch(() => {});
   savePlayerJson(player,"blueprints",blueprints(player).filter(item => item.structure !== b.structure));
   player.sendMessage("Deleted " + b.name);
 }

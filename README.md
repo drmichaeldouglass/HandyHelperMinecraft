@@ -1,6 +1,6 @@
 # 🪄 Helper Tools: a Minecraft Bedrock Add-On
 
-**Current version: 1.6.0** · Requires Minecraft Bedrock **1.26.40 or newer** · No experiments needed
+**Current version: 1.6.1** · Requires Minecraft Bedrock **1.26.40 or newer** · No experiments needed
 
 Helper Tools gives every player a **Helper Device**, a glowing magic wand. Use it and a colourful menu opens with one-tap helpers: change the time or weather, heal up, escape from a cave, gain superpowers, summon tame pets, teleport to friends or biomes, and build anything from a simple hole to a whole furnished village, a glowing beacon, a sphere or a swimming pool. Builder tools show a glowing 3D preview in the world before anything changes, and you can undo and redo up to five builds.
 
@@ -82,7 +82,7 @@ Every teleport loads the destination first and puts you on solid ground with hea
 - 💎 **Ore Detector**: pick an ore (diamonds, ancient debris, emeralds, gold, iron, redstone, lapis, copper, coal or quartz) and a distance of 8 to 32 blocks. It counts the ore blocks around you, says how far away the closest one is and which way (for example "4 east, 9 down"), and draws a trail of green sparkles towards it for 15 seconds.
 - 👻 **Show Monster Spawn Spots**: marks pitch-dark floor within 16 blocks where monsters can spawn with grey clouds for 30 seconds. It is made for caves and buildings: open ground under the sky is dark only at night, so it is not marked.
 - 🧭 **Coordinates & Chunk Borders**: turns the on-screen coordinates on or off (for everyone in the world), or outlines the 16 × 16 chunk you are in for 60 seconds.
-- ⛏️ **Mining & Farming Powers**: switch each one on or off for yourself. **Tree Feller** fells a whole natural tree when you chop a log with an axe (log cabins are safe: it only works when natural leaves touch the trunk). **Vein Miner** breaks the rest of an ore vein when you mine one block with a pickaxe. **Auto-Replant** replants ripe wheat, carrots, potatoes, beetroot and nether wart using seeds from your inventory. Sneak while breaking a block to break just that one. Extra blocks drop as if mined without enchantments, and your tool wears as if it broke each block.
+- ⛏️ **Mining & Farming Powers**: switch each one on or off for yourself. **Tree Feller** fells a whole natural tree when you chop a log with an axe (log cabins are safe: it only works when natural leaves touch the trunk). **Vein Miner** breaks the rest of an ore vein when you mine one block with a pickaxe. **Auto-Replant** replants ripe wheat, carrots, potatoes, beetroot and nether wart using seeds from your inventory. Sneak while breaking a block to break just that one. Extra ore drops follow your pickaxe's Silk Touch or Fortune; extra logs drop as if chopped without enchantments. Your tool wears as if it broke each block.
 
 ### 🐾 Pets & Companions
 - 🐕 Tamed dog, 🐈 tamed cat, 🦜 tamed parrot, 🐴 tamed horse with a saddle, 🦾 iron golem bodyguard and 🦎 axolotl.
@@ -221,7 +221,7 @@ These work with Cheats on. They are handy if you lose your device or prefer typi
 You can also get a spare device from the main menu with **🎁 Get Extra Helper Device**.
 
 ### Multiplayer
-Operators can open **Builder Tools → World Protection** to restrict building, undo, cleanup, mining powers, game modes, coordinates, time and weather controls to operators. Members can use those tools by default. Visitors cannot edit with them.
+Operators can open **Builder Tools → World Protection** to restrict building, undo, copying and blueprints, cleanup, mining powers, game modes, coordinates, time and weather controls, effects, item and gear kits, enchanting, XP, pets, and teleports to players, coordinates and biomes to operators. Life Savers, returning to spawn, waypoints and your death spot stay available to everyone. Members can use those tools by default. Visitors cannot edit with them.
 
 To protect a plot, mark two opposite corners with **Copy & Paste**, then select **World Protection → Protect marked plot**. The entire vertical column between those corners is protected in that dimension, even for operators. Select the plot to remove protection. These settings cover direct Helper Tools edits. Ordinary Minecraft actions, spreading fluids, explosions and other add-ons can still affect the plot.
 
