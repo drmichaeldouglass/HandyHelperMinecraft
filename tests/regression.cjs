@@ -3145,3 +3145,118 @@ test('undoing a doorbell forgets it, so a button placed there later stays silent
   ctx.pruneDoorbells(dimension, { x1: 0, y1: 64, z1: 0, x2: 10, y2: 66, z2: 10 });
   assert.deepEqual([...ctx.loadDoorbells().map(d => d.x)], [9]);
 });
+
+test('large house staircase leads onto the upper floor without a gap', () => {
+  for (const facing of FACINGS) {
+    const { ctx, player } = harness();
+    player.getViewDirection = () => facing;
+    const plan = ctx.createLargeHousePlan(player);
+    const blocks = new Map();
+    for (const command of plan.commands) {
+      const p = ctx.parseBlockCommand(command);
+      for (let x = p.x1; x <= p.x2; x++) for (let y = p.y1; y <= p.y2; y++) for (let z = p.z1; z <= p.z2; z++) blocks.set(`${x},${y},${z}`, p.blockId);
+    }
+    const at = (x, y, z) => blocks.get(Object.values(ctx.localPoint(plan.context, x, y, z)).join(',')) || 'minecraft:air';
+    for (const x of [1, 2, 3]) {
+      for (let step = 0; step < 4; step++) assertStep(at, x, step, 1 + step, 1, `large house step ${step}`);
+      assert.notEqual(at(x, 4, 6), 'minecraft:air', 'landing');
+      assertStep(at, x, 4, 5, 1, 'large house landing');
+    }
+  }
+});
+
+test('light up twice never stacks torches, and skips floors that cannot hold one', async () => {
+  const { ctx, player, dimension } = harness();
+  withPlayerProperties(player);
+  const world = sparseWorld(dimension);
+  for (let x = -12; x <= 12; x += 6) for (let z = -12; z <= 12; z += 6) world.set(x, 63, z, 'minecraft:dirt');
+  world.set(0, 64, 0, 'minecraft:wheat');
+  world.set(6, 64, 0, 'minecraft:oak_slab');
+  const run = dimension.runCommand;
+  dimension.runCommand = c => {
+    const m = c.match(/^setblock (-?\d+) (-?\d+) (-?\d+) minecraft:torch$/);
+    if (m) world.set(+m[1], +m[2], +m[3], 'minecraft:torch');
+    return run(c);
+  };
+  await ctx.lightUpArea(player);
+  assert.equal(world.commands.length, 23, world.commands.join('\n'));
+  await ctx.lightUpArea(player);
+  assert.equal(world.commands.length, 23, 'nothing left to light');
+});
+
+test('posts can stand on full blocks whose names resemble fragile ones', () => {
+  const { ctx } = harness();
+  const holds = typeId => ctx.supportsPost({ typeId, isAir: false });
+  for (const id of ['dirt_with_roots', 'mangrove_roots', 'sea_lantern', 'crimson_stem', 'mushroom_stem', 'tube_coral_block', 'dried_kelp_block', 'grass_block', 'redstone_lamp'])
+    assert.equal(holds('minecraft:' + id), true, id);
+  for (const id of ['torch', 'lantern', 'wheat', 'melon_stem', 'kelp', 'daylight_detector_inverted', 'trip_wire', 'short_grass', 'water'])
+    assert.equal(holds('minecraft:' + id), false, id);
+  assert.equal(holds('tools:chair'), false);
+});
+
+test('night lamps stand on the ground in grass and leave ceilings alone', () => {
+  const { ctx, player, dimension } = harness();
+  const world = sparseWorld(dimension);
+  for (const [x, z] of [[6, 0], [-6, 0], [0, 6]]) world.set(x, 63, z, 'minecraft:grass_block');
+  world.set(6, 64, 0, 'minecraft:short_grass');
+  world.set(-6, 66, 0, 'minecraft:oak_planks'); // two-block room, with only its roof free
+  const plan = ctx.createStreetLampPlan(player, 6);
+  assert.ok(plan.commands.includes('fill 6 64 0 6 65 0 minecraft:oak_fence'), plan.commands.join('\n'));
+  assert.ok(plan.commands.includes('fill -6 67 0 -6 68 0 minecraft:oak_fence'));
+  assert.equal(plan.count, 3);
+});
+
+test('monster spawn spots are not marked above plants', () => {
+  const { ctx, dimension } = harness();
+  const world = sparseWorld(dimension);
+  world.set(2, 63, 2, 'minecraft:short_grass'); world.set(2, 64, 2, 'minecraft:air', {}, 0);
+  assert.equal(ctx.canMonsterSpawnAt(dimension, 2, 64, 2), false);
+});
+
+test('vein miner drops nothing when the pickaxe is too weak for the ore', () => {
+  const { ctx, player, dimension } = harness();
+  powersPlayer(ctx, player, 'minecraft:wooden_pickaxe', { power_vein_miner: true });
+  const world = sparseWorld(dimension);
+  world.set(1, 10, 0, 'minecraft:diamond_ore');
+  const spawned = [];
+  dimension.spawnItem = stack => spawned.push(stack);
+  // The game returns undefined when the tool cannot mine the block.
+  ctx.world.getLootTableManager = () => ({ generateLootFromBlock: () => undefined });
+  ctx.handlePowerBlockBreak(breakEvent(player, dimension, { x: 0, y: 10, z: 0 }, 'minecraft:diamond_ore'));
+  assert.deepEqual(world.commands, ['setblock 1 10 0 minecraft:air']);
+  assert.equal(spawned.length, 0);
+});
+
+test('redoing a doorbell after an undo brings its tune back', async () => {
+  const { ctx, player, dimension } = harness();
+  const { blocks } = blockWorld(dimension);
+  const place = dimension.runCommand;
+  const saved = new Map();
+  dimension.runCommand = c => {
+    const p = c.split(' ');
+    if (p[0] !== 'structure') return place(c);
+    if (p[1] === 'save') saved.set(p[2], new Map(blocks));
+    if (p[1] === 'load') { blocks.clear(); for (const [k, v] of saved.get(p[2])) blocks.set(k, v); }
+    return { successCount: 1 };
+  };
+  const plan = ctx.createDoorbellPlan(player, 2);
+  await ctx.executeBuildPlan(player, plan, 'doorbell', 'Completed');
+  ctx.addDoorbell(plan.dimensionId, plan.button, plan.song);
+  await ctx.executeUndo(player);
+  assert.equal(ctx.loadDoorbells().length, 0);
+  await ctx.executeRedo(player);
+  assert.deepEqual([...ctx.loadDoorbells()].map(d => [d.x, d.y, d.z, d.song]), [[plan.button.x, plan.button.y, plan.button.z, 2]]);
+});
+
+test('nether landings stand in roots and sprouts instead of dropping into caves', () => {
+  const { ctx, dimension } = harness();
+  const world = sparseWorld(dimension);
+  dimension.id = 'minecraft:nether';
+  for (const plant of ['crimson_roots', 'warped_roots', 'nether_sprouts', 'crimson_fungus']) {
+    world.blocks.clear();
+    world.set(0, 63, 0, 'minecraft:crimson_nylium');
+    world.set(0, 40, 0, 'minecraft:netherrack');
+    world.set(0, 64, 0, 'minecraft:' + plant);
+    assert.equal(ctx.findStandableColumn(dimension, 0, 0, null).y, 64, plant);
+  }
+});
