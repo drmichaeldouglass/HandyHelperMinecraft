@@ -2,6 +2,17 @@
 
 Release notes for the Helper Tools add-on, newest first. Each release bumps both pack manifests so Minecraft recognises the update.
 
+## Version 1.6.2: bug fixes
+
+- 🏡 **Large Two-Storey House:** the top of the staircase had a one-block gap that dropped you back to the ground floor. The upper floor now starts straight after the last step.
+- 💡 **Light Up Area** no longer stacks torches on torches when used twice in the same place, or tries to stand them on crops, rails, slabs, leaves and other blocks that cannot hold one.
+- 🌃 **Night Lamps** stand on the ground instead of on top of grass, flowers or snow, and no longer punch through ceilings and branches.
+- 👻 **Show Monster Spawn Spots** no longer marks the empty space above grass, flowers and other plants.
+- ⛏️ **Vein Miner** with a pickaxe too weak for the ore no longer drops the rest of the vein (a wooden pickaxe could collect diamonds). It now always drops what your pickaxe would.
+- 🔔 Redoing a doorbell after an undo brings its tune back; the button used to stay silent.
+- 🚀 Landings in the Crimson and Warped Forests treat roots, sprouts and fungi like grass, so they no longer send you down into a cave.
+- 🛡️ Monster Begone and Area Cleanup now recognise the parched, the desert skeleton.
+
 ## Version 1.6.1: bug fixes
 
 - 🚀 Teleports to coordinates, biomes, spawn and waypoints no longer drop you into a cave when the surface is covered in grass, flowers, snow or carpet. Escape to Surface and the lava rescue had the same problem.

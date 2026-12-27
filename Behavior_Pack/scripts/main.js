@@ -59,6 +59,7 @@ const HOSTILE_MOBS = new Set([
   "minecraft:drowned",
   "minecraft:skeleton",
   "minecraft:stray",
+  "minecraft:parched",
   "minecraft:wither_skeleton",
   "minecraft:creeper",
   "minecraft:spider",
@@ -1113,7 +1114,8 @@ async function restoreHistory(player, redo = false) {
     if (!isAreaLoaded(dimension, bounds)) throw new Error("Move closer to the build and retry.");
     inverse = await saveSnapshot(player, dimension, bounds, type);
     await runCommand(dimension, `structure load ${structureName} ${bounds.x1} ${bounds.y1} ${bounds.z1}`);
-    pruneDoorbells(dimension, bounds);
+    inverse.doorbells = pruneDoorbells(dimension, bounds);
+    restoreDoorbells(dimension, record.doorbells);
     source.pop();
     target.push(inverse);
     inverse = null;
@@ -1973,7 +1975,8 @@ function createLargeHousePlan(player) {
   q.push(fillLocal(c, 14, 1, 0, 14, 7, 10, "minecraft:spruce_planks"));
   q.push(fillLocal(c, 1, 1, 1, 13, 7, 9, "minecraft:air"));
   q.push(fillLocal(c, 1, 4, 1, 13, 4, 9, "minecraft:oak_planks"));
-  q.push(fillLocal(c, 1, 4, 2, 3, 4, 6, "minecraft:air"));
+  // The top step (z = 5) is level with the upper floor, so the opening ends there.
+  q.push(fillLocal(c, 1, 4, 2, 3, 4, 5, "minecraft:air"));
   q.push(fillLocal(c, 7, 1, 0, 7, 2, 0, "minecraft:air"));
   pushDoorCommands(q, c, 7, 1, 0, 0, 1, "minecraft:spruce_door");
   for (const y of [2, 6]) {
@@ -4180,9 +4183,9 @@ function createStreetLampPlan(player, radius) {
       for (let y = py + 4; y >= py - 4; y--) {
         if (y + 3 > range.max || y - 1 < range.min) continue;
         try {
-          const block = dimension.getBlock({ x, y, z });
-          const below = dimension.getBlock({ x, y: y - 1, z });
-          if (!block || !below || !block.isAir || below.isAir || LIQUID_BLOCKS.has(below.typeId)) continue;
+          // The post is four blocks tall and must not replace a ceiling or a branch.
+          const hasRoom = [0, 1, 2, 3].every((up) => isPassable(dimension.getBlock({ x, y: y + up, z })));
+          if (!hasRoom || !supportsPost(dimension.getBlock({ x, y: y - 1, z }))) continue;
         } catch (e) { break; }
         commands.push(`fill ${x} ${y} ${z} ${x} ${y + 1} ${z} minecraft:oak_fence`);
         commands.push(`setblock ${x} ${y + 2} ${z} minecraft:redstone_lamp`);
@@ -4709,7 +4712,7 @@ function addDoorbell(dimensionId, location, songIndex) {
   try { world.setDynamicProperty(DOORBELLS_KEY, JSON.stringify(list)); } catch (e) {}
 }
 
-/** Forgets doorbells inside `bounds` whose button is gone, for example after an undo. */
+/** Forgets doorbells inside `bounds` whose button is gone, for example after an undo, and returns them. */
 function pruneDoorbells(dimension, bounds) {
   const list = loadDoorbells();
   const kept = list.filter((d) => {
@@ -4722,8 +4725,19 @@ function pruneDoorbells(dimension, bounds) {
       return true;
     }
   });
-  if (kept.length === list.length) return;
+  if (kept.length === list.length) return [];
   try { world.setDynamicProperty(DOORBELLS_KEY, JSON.stringify(kept)); } catch (e) {}
+  return list.filter((d) => !kept.includes(d));
+}
+
+/** Registers doorbells an undo forgot again once a redo has put their buttons back. */
+function restoreDoorbells(dimension, doorbells) {
+  for (const d of doorbells || []) {
+    try {
+      const block = dimension.getBlock({ x: d.x, y: d.y, z: d.z });
+      if (block && /_button$/.test(block.typeId)) addDoorbell(d.dimensionId, d, d.song);
+    } catch (e) {}
+  }
 }
 
 /** Note blocks play F♯3 at pitch 1; each semitone multiplies the pitch by 2^(1/12). */
@@ -5258,8 +5272,7 @@ async function lightUpArea(player) {
           try {
             const block = dim.getBlock({ x: tx, y: ty, z: tz });
             const below = dim.getBlock({ x: tx, y: ty - 1, z: tz });
-            if (isPassable(block) && below && !below.isAir && !LIQUID_BLOCKS.has(below.typeId) &&
-                !isSoftCover(below) && below.isSolid !== false) {
+            if (isPassable(block) && supportsPost(below)) {
               await runCommand(dim, `setblock ${tx} ${ty} ${tz} minecraft:torch`);
               torchCount++;
               break;
@@ -5440,7 +5453,7 @@ const UNSAFE_FLOORS = new Set([
 // Plants, snow layers and carpets a player can stand in. Landing searches
 // treat them like air so a flower or snow layer on the surface does not send
 // the search down into a cave.
-const SOFT_COVER_PATTERN = /^minecraft:(short_grass|tall_grass|short_dry_grass|tall_dry_grass|fern|large_fern|deadbush|bush|firefly_bush|dandelion|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|lily_of_the_valley|torchflower|sunflower|lilac|rose_bush|peony|pink_petals|wildflowers|leaf_litter|(open|closed)_eyeblossom|cactus_flower|snow_layer|[a-z_]*carpet|[a-z_]*sapling|(brown|red)_mushroom|vine|glow_lichen)$/;
+const SOFT_COVER_PATTERN = /^minecraft:(short_grass|tall_grass|short_dry_grass|tall_dry_grass|fern|large_fern|deadbush|bush|firefly_bush|dandelion|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|lily_of_the_valley|torchflower|sunflower|lilac|rose_bush|peony|pink_petals|wildflowers|leaf_litter|(open|closed)_eyeblossom|cactus_flower|(crimson|warped)_roots|nether_sprouts|(crimson|warped)_fungus|snow_layer|[a-z_]*carpet|[a-z_]*sapling|(brown|red)_mushroom|vine|glow_lichen)$/;
 
 function isSoftCover(block) {
   return Boolean(block) && !block.isAir && !UNSAFE_FLOORS.has(block.typeId) && SOFT_COVER_PATTERN.test(block.typeId);
@@ -5454,6 +5467,16 @@ function isLandingFloor(block, allowWater = true) {
   if (!block || block.isAir || UNSAFE_FLOORS.has(block.typeId) || isSoftCover(block)) return false;
   if (LIQUID_BLOCKS.has(block.typeId)) return allowWater;
   return block.isSolid !== false;
+}
+
+// Blocks a torch or lamp post cannot stand on. The stable Script API has no
+// `Block.isSolid`, so partial and fragile blocks are recognised by name.
+const UNSUPPORTIVE_FLOOR = /leaves|slab|stairs|pane|door|sign|torch|lantern|rail|lever|button|pressure_plate|:bed$|chest|farmland|waterlily|cactus|campfire|ladder|hopper|redstone_wire|trip_?wire|repeater|comparator|bell|lectern|cake|candle|chain|skull|_head|flower_pot|banner|:web$|portal|bubble_column|scaffolding|end_rod|daylight_detector|vines|roots$|_bush|_fungus|_crop|(melon|pumpkin)_stem|:kelp$|seagrass|coral|:(wheat|carrots|potatoes|beetroot|nether_wart|cocoa|reeds|bamboo|pitcher_plant|fire|soul_fire|powder_snow)$/;
+const FULL_BLOCKS = /^minecraft:(dirt_with_roots|mangrove_roots|muddy_mangrove_roots|[a-z_]*coral_block|sea_lantern)$/;
+
+function supportsPost(block) {
+  if (!isLandingFloor(block, false)) return false;
+  return FULL_BLOCKS.test(block.typeId) || !(block.typeId.startsWith("tools:") || UNSUPPORTIVE_FLOOR.test(block.typeId));
 }
 
 // Chunk radius of the temporary ticking area, and how long to let it load.
@@ -6655,7 +6678,7 @@ function canMonsterSpawnAt(dimension, x, y, z) {
   const head = dimension.getBlock({ x, y: y + 1, z });
   if (!head || !head.isAir) return false;
   const floor = dimension.getBlock({ x, y: y - 1, z });
-  if (!floor || floor.isAir || floor.isLiquid || NO_SPAWN_FLOOR.test(floor.typeId)) return false;
+  if (!floor || floor.isAir || floor.isLiquid || isSoftCover(floor) || NO_SPAWN_FLOOR.test(floor.typeId)) return false;
   return feet.getLightLevel() === 0;
 }
 
@@ -6866,15 +6889,6 @@ function touchesNaturalCrown(dimension, positions) {
   return false;
 }
 
-function toolHasEnchantment(tool, ids) {
-  try {
-    const enchantable = tool && tool.getComponent("enchantable");
-    return Boolean(enchantable) && ids.some((id) => enchantable.hasEnchantment(id));
-  } catch (e) {
-    return false;
-  }
-}
-
 /**
  * Breaks one block the way `tool` would mine it and reports whether it broke.
  * Returns null when the loot API is unavailable, so the caller falls back to
@@ -6895,17 +6909,17 @@ function breakBlockWithTool(dimension, p, tool) {
 }
 
 /**
- * Breaks every position, dropping its loot. With a Silk Touch or Fortune tool
- * the drops follow that tool's enchantments, like the block the player mined.
+ * Breaks every position, dropping its loot. When a tool is given the drops are
+ * what that tool would mine: Silk Touch and Fortune count, and a pickaxe too
+ * weak for the ore drops nothing.
  */
 function breakBlocksWithDrops(dimension, positions, tool) {
   let broken = 0;
   const settings = policy();
-  const useTool = toolHasEnchantment(tool, ["silk_touch", "fortune"]);
   for (const p of positions) {
     if (protectedPoint(settings, dimension.id, p)) continue;
     try {
-      const handled = useTool ? breakBlockWithTool(dimension, p, tool) : null;
+      const handled = tool ? breakBlockWithTool(dimension, p, tool) : null;
       if (handled !== null) {
         if (handled) broken++;
         continue;
